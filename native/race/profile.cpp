@@ -146,6 +146,9 @@ void plan(const Track &track, Vehicle &car, const Conditions &env, GeometryCache
     auto &profile = car.profile;
     const auto &p = car.spec;
     const auto &s = car.state;
+    auto film =
+        env.pavement ? env.pavement->sample(s.cursor, s.d) : Film{env.water_mm, 0., env.track_c};
+    double observed_water = .25 * std::round(4. * film.water);
     double mu = 0, mass = p.dry_mass + p.driver_mass + s.fuel;
     // The engineering envelope uses onboard temperature and pressure readings
     // and an estimate of tyre condition. Internal carcass damage is unavailable.
@@ -162,13 +165,31 @@ void plan(const Track &track, Vehicle &car, const Conditions &env, GeometryCache
         estimated.blister = .25 * std::round(actual.blister * 4);
         estimated.grain = .25 * std::round(actual.grain * 4);
         estimated.degradation = .25 * std::round(actual.degradation * 4);
-        mu += .25 * tyre_mu(p, estimated, mass * gravity / 4, pressure,
-                            .1 * std::round(env.water_mm * 10), 30.);
+        mu += .25 *
+              tyre_mu(p, estimated, mass * gravity / 4, pressure, observed_water,
+                      std::max(30., s.v)) *
+              film.adhesion();
     }
     int grip_bin = std::clamp(int(std::floor(mu * 10)), 1, 35);
     int mass_bin = int(std::floor(mass / 10));
     if (grip_bin == profile.grip_bin && mass_bin == profile.mass_bin)
         return;
+    // Profiles are functions of quantised grip/mass and the current mechanical
+    // envelope. Wet wheel tracks often alternate between the same few bins.
+    if (profile.mass_bin < 0) {
+        car.recent_profiles.clear(); // changed mechanical condition
+    } else {
+        for (auto &prior : car.recent_profiles) {
+            if (prior.grip_bin == grip_bin && prior.mass_bin == mass_bin) {
+                std::swap(prior, profile);
+                return;
+            }
+        }
+        if (car.recent_profiles.size() == 3)
+            car.recent_profiles.erase(car.recent_profiles.begin());
+        car.recent_profiles.push_back(std::move(profile));
+        profile = {};
+    }
     profile.grip_bin = grip_bin;
     profile.mass_bin = mass_bin;
     mu = (grip_bin + .3) / 10.;

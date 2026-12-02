@@ -1,5 +1,7 @@
 #pragma once
 #include "contact.hpp"
+#include "weather.hpp"
+#include "sport.hpp"
 #include "driver.hpp"
 #include <array>
 #include <map>
@@ -98,6 +100,9 @@ struct Conditions {
     bool race_start = false, formation = false;
     std::array<double, 2> pit_apron{};
     std::vector<std::array<double, 2>> barrier_zones;
+    Weather weather;
+    SportingRules rules;
+    const Pavement *pavement{};
 };
 
 struct Start {
@@ -123,6 +128,7 @@ struct Order {
     Control command;
 };
 struct State {
+    SportingState sport;
     Cursor cursor;
     double d{}, v{}, lateral_v{}, heading{}, fuel{}, energy{}, coolant{}, ax{}, ay{}, shift_left{};
     double used_kj{}, recovered_kj{}, distance{}, last_gate = -1;
@@ -151,6 +157,7 @@ struct Wheel {
 };
 struct Reading {
     double friction_brake_kw{}, launch_bound_n{}, escape_resistance_n{};
+    double water{}, rubber{}, asphalt{}, air{}, rain{};
     double rpm{}, power{}, electric_kw{}, drag{}, lift{}, airflow{}, wake{}, ax{}, ay{};
     double throttle{}, brake{}, steer{}, drs{}, front_aero{}, shift{}, wheelspin{}, clutch = 1,
                                                                                     push_force{};
@@ -196,6 +203,8 @@ struct Vehicle {
     std::uint64_t seed{};
     std::array<int, slot_count> health_bins{};
     double merge_pit{}, merge_main{}; // start of the shared pavement, derived from the ribbons
+    std::vector<Profile> recent_profiles;
+    bool counted_lap{};               // crossing confirmed during this integration step
     int grid_lap = 0;                 // initial epoch for a grid straddling the timing line
 };
 void init_service(Vehicle &car, const Conditions &env);
@@ -208,7 +217,7 @@ void impact_damage(Vehicle &car, Vec normal, double delta_v, double time, Batch 
 void barrier_contact(Vehicle &car, const Track &track, const Frame &before, double initial_d,
                      double initial_heading, double time, Batch &batch);
 void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double water,
-                       std::int64_t tick, Batch &batch);
+                       bool weather_stops, std::int64_t tick, Batch &batch);
 void validate_jobs(const Vehicle &car, const ServiceRequest &req);
 void request_stop(Vehicle &car, const ServiceRequest &req, std::int64_t tick, Batch &batch,
                   const std::vector<Vehicle> &field);
@@ -231,6 +240,11 @@ void finish_attack(Vehicle &car, const std::vector<Vehicle> &field, double lengt
 Control control(const Track &track, const Vehicle &car, double gap, double leader_v);
 void integrate(const Track &track, Vehicle &car, const Conditions &env, double wake, bool drs,
                Control input, double seconds = dt);
+void record_clean_times(Vehicle &, bool legal, double from, double to, double length,
+                        std::int64_t tick);
+void compare_clean_passage(const Vehicle &, double end, double length,
+                           std::map<std::string, double> &evidence);
+
 class Dynamics {
   public:
     Dynamics(const Track &track, Conditions conditions,
@@ -240,12 +254,32 @@ class Dynamics {
     std::int64_t tick() const { return tick_; }
     const auto &cars() const { return cars_; }
     const auto &orders() const { return orders_; }
+    const auto &pavement() const { return pavement_; }
+    double race_clock(double wall) const {
+        return wall - (env_.rules.suspend_clock ? direction_.suspended_s : 0.);
+    }
+    const auto &direction() const { return direction_; }
+    void restore_world(std::vector<Pavement::Strip>, std::vector<StationWeather>, RaceControl);
+    std::vector<Classification> classification() const;
+    void inherit_surface(const Dynamics &previous, double start_offset_s);
+    void review(int case_id, const std::string &entry);
     void restore(std::int64_t tick, std::vector<State> states, std::vector<Order> queue);
 
   private:
     const Track &track_;
     Conditions env_;
+    Pavement pavement_;
+    RaceControl direction_;
+    std::vector<size_t> open_cases_;
     std::vector<Vehicle> cars_;
+    void direct(Batch &batch);
+    void officiate(size_t first, Batch &batch, const std::vector<size_t> &order);
+    void obey(Vehicle &car, Control &input) const;
+    double progress(const Vehicle &car) const;
+    void investigate(const Vehicle &car, std::string other, std::string reason,
+                     std::map<std::string, double> evidence, Batch &batch);
+    void decide_cases(Batch &batch);
+    void investigate_contact(Vehicle &, Vehicle &, const std::map<std::string, double> &, Batch &);
     std::map<std::string, std::vector<size_t>> crews_;
     GeometryCache geometry_;
     std::vector<Order> orders_;

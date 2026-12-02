@@ -64,6 +64,7 @@ int main() {
     live.advance(800, 0);
     Dynamics restored(track, {22, 30, 0, false, false, {}}, {{p, start}});
     restored.restore(live.tick(), {live.cars()[0].state}, live.orders());
+    restored.restore_world(live.pavement().strips(), live.pavement().stations(), live.direction());
     auto a = live.advance(3200, 50), b = restored.advance(3200, 50);
     if (a.rows != b.rows || a.events.empty() || live.cars()[0].state.distance < 1000 ||
         !(live.cars()[0].state.fuel < start.fuel))
@@ -107,6 +108,8 @@ int main() {
         throw std::runtime_error("fuel must flow at the stand");
     Dynamics continued(track, weather, {{service_car, inbound}});
     continued.restore(service.tick(), {middle}, service.orders());
+    continued.restore_world(service.pavement().strips(), service.pavement().stations(),
+                            service.direction());
     if (service.advance(3000, 10).rows != continued.advance(3000, 10).rows)
         throw std::runtime_error("service replay diverged");
     auto &finished = service.cars().front().state;
@@ -129,12 +132,15 @@ int main() {
     Conditions race{22, 30, 0, false, false, {}};
     race.race_start = true;
     race.seed = 18;
+    race.weather.fronts.push_back({0, 40, .15, .12, 1.5, 65.});
+    race.rules.active = true;
     Dynamics pack(track, race, entries), replay(track, race, entries);
     pack.advance(923, 0);
     std::vector<State> minds;
     for (const auto &car : pack.cars())
         minds.push_back(car.state);
     replay.restore(pack.tick(), minds, pack.orders());
+    replay.restore_world(pack.pavement().strips(), pack.pavement().stations(), pack.direction());
     auto live_batch = pack.advance(1500, 10), replay_batch = replay.advance(1500, 10);
     if (live_batch.rows != replay_batch.rows ||
         live_batch.events.size() != replay_batch.events.size())

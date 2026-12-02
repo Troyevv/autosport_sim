@@ -2,12 +2,15 @@
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from datetime import date
+from math import isfinite
 from threading import Lock
 from itertools import groupby
 from hashlib import sha256
 
-from _race_space import Dynamics
+from _race_space import Dynamics, Road
 
+from .direction import bulletin, weather_for
 from .service import (
     PitRequest,
     SLOTS,
@@ -17,9 +20,15 @@ from .service import (
     commit_inventory,
 )
 from .layouts import VERSION, event_layout, load_layout
-from .vehicles import CORNERS, career_vehicle
+from .vehicles import CORNERS, career_vehicle, compounds
 from ..catalog import lineup_for
-from ..statistics.models import ChannelBlock, Fact, Component, Context as FactContext
+from ..statistics.models import (
+    ChannelBlock,
+    Fact,
+    Component,
+    Context as FactContext,
+    SessionScope,
+)
 
 TICK_US = 20_000
 BASE_CHANNELS = (
@@ -89,6 +98,15 @@ CHANNELS = (
         "retired",
     )
     + tuple(f"part/{slot}/{quantity}" for slot in SLOTS for quantity in QUANTITIES)
+    + (
+        "water_mm",
+        "surface_rubber",
+        "asphalt_c",
+        "air_c",
+        "rain_mm_h",
+        "vsc_delta_s",
+        "marshal_flag",
+    )
 )
 INDEX = {name: i for i, name in enumerate(CHANNELS)}
 
@@ -140,6 +158,13 @@ class Session:
         tyre_sets=None,
         component_states=None,
         formation=False,
+        weather=None,
+        distance_laps=None,
+        duration_s=None,
+        sporting_rules=None,
+        weekend_id=None,
+        session_id=None,
+        weekend_start_s=None,
     ):
         if kind not in {"test", "practice", "qualifying", "sprint", "race"}:
             raise ValueError("Unknown session kind")
@@ -173,6 +198,40 @@ class Session:
         ]
         if len(serials) != len(set(serials)):
             raise ValueError("Physical serial belongs to two entries")
+        if not field:
+            raise ValueError("Empty session field")
+        if kind != "test" and len({row["series"] for row in field}) != 1:
+            raise ValueError("Competition requires one championship bulletin")
+        weekend_id = weekend_id or layout_id
+        session_id = session_id or kind
+        if weekend_start_s is None:
+            weekend_start_s = {
+                "test": 0,
+                "practice": 36000,
+                "qualifying": 50400,
+                "sprint": 45000,
+                "race": 54000,
+            }[kind]
+        if (
+            not isfinite(weekend_start_s)
+            or not 0 <= weekend_start_s <= 7 * 86400
+            or weekend_start_s != int(weekend_start_s)
+        ):
+            raise ValueError("Invalid weekend session time")
+        weather = deepcopy(
+            weather_for(
+                seed,
+                kind,
+                weather,
+                weekend_id,
+                weekend_start_s,
+                layout.track.ribbon(Road.circuit).length,
+            )
+        )
+        rules = deepcopy(
+            sporting_rules
+            or bulletin(field[0]["series"], kind, layout, distance_laps, duration_s)
+        )
         self._lock = Lock()
         self._config = dict(
             layout_id=layout_id,
@@ -184,7 +243,12 @@ class Session:
             water_mm=water_mm,
             drs_enabled=drs_enabled,
             kind=kind,
+            weekend_id=weekend_id,
+            session_id=session_id,
+            weekend_start_s=weekend_start_s,
             formation=formation,
+            weather=weather,
+            sporting_rules=rules,
         )
         conditions = dict(
             seed=seed,
@@ -194,6 +258,8 @@ class Session:
             track_c=track_c,
             water_mm=water_mm,
             drs_enabled=drs_enabled,
+            weather=weather,
+            rules=rules,
             unrestricted_drs=kind not in {"race", "sprint"},
             zones=layout.info["drs"],
             sectors=layout.info["sectors"],
@@ -207,7 +273,16 @@ class Session:
         self._native = Dynamics(layout.track, conditions, field)
 
     @classmethod
-    def for_event(cls, state, event_id, entries, *, options=None, **conditions):
+    def for_event(
+        cls,
+        state,
+        event_id,
+        entries,
+        *,
+        options=None,
+        previous_session=None,
+        **conditions,
+    ):
         """Resolve the calendar layout and admit dated career serials in grid order."""
         world = lineup_for(state)
         event = next((e for e in world["events"] if e["id"] == event_id), None)
@@ -229,8 +304,65 @@ class Session:
                     **(options or {}).get(entry, {}),
                 )
             )
+        if event["series"] == "wec" and conditions.get("kind") == "race":
+            conditions.setdefault(
+                "duration_s", int(event["format"].removesuffix("h")) * 3600
+            )
+        # The opening stock often has only one shared spare per team. Nominate a
+        # rain set for an unallocated serial, preserving used sets and team orders.
+        nominations = {}
+        for opt in (options or {}).values():
+            for serial, name in (opt.get("spare_compounds") or {}).items():
+                if nominations.setdefault(serial, name) != name:
+                    raise ValueError("Conflicting nominations for shared tyre serial")
+        for car in sorted(field, key=lambda row: row["entry"]):
+            reserve = next(iter(sorted(car["spares"])), None)
+            for serial, spare in car["spares"].items():
+                if serial in car.get("prior_sets", {}):
+                    continue
+                default = spare["compound"]
+                if serial == reserve:
+                    default = (
+                        "wet"
+                        if car["compound"] != "wet"
+                        else compounds(car["category"])[0]
+                    )
+                spare["compound"] = nominations.setdefault(serial, default)
         conditions.setdefault("seed", state["setup"]["seed"])
-        return cls(event_layout(event), field, **conditions)
+        kind = conditions.get("kind", "test")
+        days = (
+            date.fromisoformat(state["date"]) - date.fromisoformat(event["start"])
+        ).days
+        hours = {"test": 9, "practice": 10, "qualifying": 16, "sprint": 12, "race": 15}
+        conditions.setdefault(
+            "weekend_id", f"{event['series']}/{event['start']}/{event_id}"
+        )
+        conditions.setdefault("session_id", f"{event_id}/{state['date']}/{kind}")
+        # The calendar has day precision. Use a stable minute within the published
+        # session hour unless the caller supplies the actual weekend start time.
+        minute = (
+            int.from_bytes(
+                sha256(conditions["session_id"].encode()).digest()[:2], "big"
+            )
+            % 60
+        )
+        conditions.setdefault(
+            "weekend_start_s", days * 86400 + hours[kind] * 3600 + minute * 60
+        )
+        session = cls(event_layout(event), field, **conditions)
+        if previous_session is not None:
+            with previous_session._lock:
+                before, after = previous_session._config, session._config
+                if any(
+                    before[key] != after[key]
+                    for key in ("weekend_id", "layout_id", "layout_version", "seed")
+                ):
+                    raise ValueError(
+                        "Surface handover requires the same event, layout and weather seed"
+                    )
+                offset = after["weekend_start_s"] - before["weekend_start_s"]
+                session._native.inherit_surface(previous_session._native, offset)
+        return session
 
     def _inventory(self):
         with self._lock:
@@ -267,11 +399,31 @@ class Session:
             batch["period_ticks"] = sample_every
             return batch
 
+    def surface(self, station_m, offset_m, *, pit=False):
+        with self._lock:
+            return self._native.surface(station_m, offset_m, pit)
+
+    def forecast(self, station_m, horizon_s):
+        with self._lock:
+            return self._native.forecast(station_m, horizon_s)
+
+    def request_review(self, case_id, entry):
+        with self._lock:
+            self._native.review(case_id, entry)
+
+    def race_control(self):
+        with self._lock:
+            return self._native.race_control()
+
+    def classification(self):
+        with self._lock:
+            return self._native.classification()
+
     def checkpoint(self):
         with self._lock:
             return dict(
                 version=1,
-                physics_revision=5,
+                physics_revision=7,
                 config=deepcopy(self._config),
                 native=self._native.checkpoint(),
             )
@@ -284,9 +436,19 @@ class Session:
             3,
             4,
             5,
+            6,
+            7,
         }:
             raise ValueError("Unsupported race physics checkpoint")
-        result = cls(**saved["config"])
+        if (
+            saved.get("physics_revision", 1) >= 6
+            and saved["native"]["version"] != saved["physics_revision"] - 1
+        ):
+            raise ValueError("Missing world state in current checkpoint")
+        config = deepcopy(saved["config"])
+        if saved.get("physics_revision", 1) < 6:
+            config.setdefault("weather", {})
+        result = cls(**config)
         result._native.restore(saved["native"])
         return result
 
@@ -323,6 +485,46 @@ class Session:
         ):
             raise ValueError("Statistics driver differs from frozen admission")
         return context.model_copy(update={"person": driver or context.person})
+
+    def result_facts(self, contexts):
+        """Stable #35 result keys are (session, entry), including non-finishers."""
+        with self._lock:
+            rows = self._native.classification()
+            native = self._native.checkpoint()
+        if (
+            not self._config["sporting_rules"]["active"]
+            or any(row["status"] == "running" for row in rows)
+            or any(
+                case["status"] == 0 or case["review_pending"]
+                for case in native["world"]["cases"]
+            )
+        ):
+            raise ValueError("Classification is provisional")
+        cars = {car["entry"]: car for car in self._config["field"]}
+        for row in rows:
+            car = cars[row["entry"]]
+            s = native["states"][car["entry"]]
+            driver = s["stop"]["driver"]
+            ctx = self._driver_context(car, contexts[car["entry"]], driver)
+            drove = sorted({0, driver, *(int(i) for i in s["resting"])})
+            crew = [car["service"]["drivers"][i]["id"] for i in drove]
+            yield Fact(
+                version=1,
+                day=car["day"],
+                access="public",
+                data=dict(
+                    kind="entry-result",
+                    context=ctx,
+                    place=row["place"] or None,
+                    status=row["status"],
+                    crew=crew,
+                    sporting_regulation=self._config["sporting_rules"]["id"],
+                    class_place=row["class_place"] or None,
+                    completed_laps=row["laps"],
+                    adjusted_us=round(row["adjusted_s"] * 1e6),
+                    retired=s["retired"],
+                ),
+            )
 
     def component_facts(self, contexts):
         """Compact odometer observations survive expiry or disabling of sampled telemetry."""
@@ -371,6 +573,8 @@ class Session:
         """Archive measured race facts and private decisions on the shared #35 contract."""
         entries = {v["entry"]: v for v in self._config["field"]}
         for event in batch["events"]:
+            if event["kind"] == "time-hold-complete":
+                continue  # Native work-clock trigger, published as penalty-served.
             entry = event["entry"]
             vehicle = entries[entry]
             context = contexts[entry]
@@ -392,6 +596,40 @@ class Session:
                     }
                 )
             end_us = round(event["time_s"] * 1e6)
+            if event["kind"] in {"weather", "flag", "sc-gathered", "race-ended"}:
+                scope = context.model_dump(
+                    include=set(SessionScope.model_fields)
+                    - set(FactContext.model_fields)
+                )
+                code = event["cause"] or event["kind"]
+                identity = (
+                    context.session,
+                    event["kind"],
+                    code,
+                    event["other"],
+                    end_us,
+                )
+                yield Fact(
+                    version=1,
+                    day=vehicle["day"],
+                    access="public",
+                    data=dict(
+                        kind="weather"
+                        if event["kind"] == "weather"
+                        else "race-control",
+                        context=scope,
+                        sporting_regulation=self._config["sporting_rules"]["id"],
+                        code=code,
+                        at_us=end_us,
+                        source_id="direction/"
+                        + sha256(repr(identity).encode()).hexdigest(),
+                        measurements=[
+                            dict(quantity=k, unit=channel_identity(k)[2], value=v)
+                            for k, v in event["measurements"].items()
+                        ],
+                    ),
+                )
+                continue
             if event["kind"] == "lap":
                 start = round((event["time_s"] - event["elapsed_s"]) * 1e6)
                 gates = [
@@ -426,6 +664,16 @@ class Session:
                     if code in {"position", "attack-completed"}
                     else "incident"
                 )
+                case_event = code in {
+                    "investigation",
+                    "steward-decision",
+                    "steward-review",
+                    "penalty-hold",
+                    "penalty-served",
+                    "penalty-deferred",
+                }
+                if case_event:
+                    kind = "penalty"
                 if slot:
                     kind = "technical-event"
                 elif code == "driver-change":
@@ -434,9 +682,12 @@ class Session:
                     code.startswith("pit-") or code == "unsafe-release-held"
                 ):
                     kind = "pit-stop"
-                source = f"{entry}/{event['other']}/{end_us}"
+                source = sha256(
+                    repr((context.session, entry, event["other"], end_us)).encode()
+                ).hexdigest()
                 if (
                     slot
+                    or case_event
                     or code.startswith("pit-")
                     or kind in {"pit-stop", "stint"}
                     or code == "retirement"
@@ -450,8 +701,21 @@ class Session:
                         end_us,
                         event.get("sequence", 0),
                     )
+                    if case_event:
+                        identity += (event["cause"],)
                     source = sha256(repr(identity).encode()).hexdigest()
+                inquiry = (
+                    "case/"
+                    + sha256(
+                        repr((context.session, event["sequence"])).encode()
+                    ).hexdigest()
+                )
                 measures = event["measurements"]
+                if code in {"contact", "investigation"}:
+                    # Brake traces remain private telemetry. Publish timing and video evidence.
+                    measures = {
+                        k: v for k, v in measures.items() if not k.endswith("_brake")
+                    }
                 if code == "pit-exit" and event["cause"] == "profile-reference":
                     value = measures["pit_loss_s"]
                     yield Fact(
@@ -477,14 +741,24 @@ class Session:
                     }
                 data = dict(
                     kind=kind,
-                    source_id=source if code == "contact" else f"{code}/{source}",
+                    sporting_regulation=self._config["sporting_rules"]["id"]
+                    if case_event or code == "entry-flag"
+                    else None,
+                    source_id=inquiry
+                    if code == "investigation"
+                    else source
+                    if code == "contact"
+                    else f"{code}/{source}",
                     at_us=end_us,
-                    related_event=None,
+                    related_event=inquiry
+                    if case_event and code != "investigation"
+                    else None,
                     code="vehicle-contact"
                     if code == "contact"
                     else f"{code}/{event['cause']}"
                     if event["cause"] and code != "pit-exit"
                     else code,
+                    other_entry=event["other"] if event["other"] in entries else None,
                     measurements=(
                         [
                             dict(
@@ -600,6 +874,8 @@ def channel_identity(col):
         "kj": "kJ",
         "kw": "kW",
         "n": "N",
+        "mm_h": "mm/h",
+        "mm": "mm",
         "kpa": "kPa",
         "w": "W",
         "c": "degC",
