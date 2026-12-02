@@ -1,5 +1,7 @@
 #pragma once
 #include "contact.hpp"
+#include "weather.hpp"
+#include "sport.hpp"
 #include "driver.hpp"
 #include <array>
 #include <map>
@@ -98,6 +100,9 @@ struct Conditions {
     bool race_start = false, formation = false;
     std::array<double, 2> pit_apron{};
     std::vector<std::array<double, 2>> barrier_zones;
+    Weather weather;
+    SportingRules rules;
+    const Pavement *pavement{};
 };
 
 struct Start {
@@ -123,6 +128,7 @@ struct Order {
     Control command;
 };
 struct State {
+    SportingState sport;
     Cursor cursor;
     double d{}, v{}, lateral_v{}, heading{}, fuel{}, energy{}, coolant{}, ax{}, ay{}, shift_left{};
     double used_kj{}, recovered_kj{}, distance{}, last_gate = -1;
@@ -151,6 +157,7 @@ struct Wheel {
 };
 struct Reading {
     double friction_brake_kw{}, launch_bound_n{}, escape_resistance_n{};
+    double water{}, rubber{}, asphalt{}, air{}, rain{};
     double rpm{}, power{}, electric_kw{}, drag{}, lift{}, airflow{}, wake{}, ax{}, ay{};
     double throttle{}, brake{}, steer{}, drs{}, front_aero{}, shift{}, wheelspin{}, clutch = 1,
                                                                                     push_force{};
@@ -196,6 +203,7 @@ struct Vehicle {
     std::uint64_t seed{};
     std::array<int, slot_count> health_bins{};
     double merge_pit{}, merge_main{}; // start of the shared pavement, derived from the ribbons
+    std::vector<Profile> recent_profiles;
     int grid_lap = 0;                 // initial epoch for a grid straddling the timing line
 };
 void init_service(Vehicle &car, const Conditions &env);
@@ -208,7 +216,7 @@ void impact_damage(Vehicle &car, Vec normal, double delta_v, double time, Batch 
 void barrier_contact(Vehicle &car, const Track &track, const Frame &before, double initial_d,
                      double initial_heading, double time, Batch &batch);
 void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double water,
-                       std::int64_t tick, Batch &batch);
+                       bool weather_stops, std::int64_t tick, Batch &batch);
 void validate_jobs(const Vehicle &car, const ServiceRequest &req);
 void request_stop(Vehicle &car, const ServiceRequest &req, std::int64_t tick, Batch &batch,
                   const std::vector<Vehicle> &field);
@@ -240,12 +248,27 @@ class Dynamics {
     std::int64_t tick() const { return tick_; }
     const auto &cars() const { return cars_; }
     const auto &orders() const { return orders_; }
+    const auto &pavement() const { return pavement_; }
+    const auto &direction() const { return direction_; }
+    void restore_world(std::vector<Pavement::Strip>, std::vector<StationWeather>, RaceControl);
+    std::vector<Classification> classification() const;
+    void review(int case_id, const std::string &entry);
     void restore(std::int64_t tick, std::vector<State> states, std::vector<Order> queue);
 
   private:
     const Track &track_;
     Conditions env_;
+    Pavement pavement_;
+    RaceControl direction_;
+    std::vector<size_t> open_cases_;
     std::vector<Vehicle> cars_;
+    void direct(Batch &batch);
+    void officiate(size_t first, Batch &batch, const std::vector<size_t> &order);
+    void obey(Vehicle &car, Control &input) const;
+    double progress(const Vehicle &car) const;
+    void investigate(const Vehicle &car, std::string other, std::string reason,
+                     std::map<std::string, double> evidence, Batch &batch);
+    void decide_cases(Batch &batch);
     std::map<std::string, std::vector<size_t>> crews_;
     GeometryCache geometry_;
     std::vector<Order> orders_;

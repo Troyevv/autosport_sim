@@ -21,7 +21,7 @@ LAYOUTS = {
 }
 
 
-def run(series, seconds, period, count, pit_cycle=False):
+def run(series, seconds, period, count, pit_cycle=False, storm=False):
     field = [
         opening_vehicle(e["id"], fuel=None, temp=75)
         for e in SEASON_LINEUP["entries"].values()
@@ -31,7 +31,28 @@ def run(series, seconds, period, count, pit_cycle=False):
         if not 1 <= count <= len(field):
             raise ValueError("Requested field exceeds available entries")
         field = field[:count]
-    sim = Session(LAYOUTS[series], field)
+    options = {}
+    if storm:
+        for car in field:
+            if car["spares"]:
+                car["spares"][min(car["spares"])]["compound"] = "wet"
+        options = dict(
+            kind="race",
+            weather=dict(
+                wind_x_m_s=2.5,
+                fronts=[
+                    dict(
+                        start_s=0,
+                        end_s=min(110.0, seconds * 0.7),
+                        centre=0.2,
+                        radius=0.2,
+                        drift_m_s=4.0,
+                        rain_mm_h=32.0,
+                    )
+                ],
+            ),
+        )
+    sim = Session(LAYOUTS[series], field, **options)
     if pit_cycle:
         assigned = set()
         orders = []
@@ -48,7 +69,7 @@ def run(series, seconds, period, count, pit_cycle=False):
             )
             orders.append((1, row["entry"], Command(service=req)))
         sim.schedule(orders)
-    samples = contacts = laps = visits = queued = 0
+    samples = contacts = laps = visits = queued = flags = decisions = 0
     # Discard each block after reading it, as a recorder does after archiving.
     ticks = seconds * 50
     elapsed = 0
@@ -60,6 +81,8 @@ def run(series, seconds, period, count, pit_cycle=False):
         laps += sum(e["kind"] == "lap" for e in batch["events"])
         visits += sum(e["kind"] == "pit-exit" for e in batch["events"])
         queued += sum(e["kind"] == "pit-queue" for e in batch["events"])
+        flags += sum(e["kind"] == "flag" for e in batch["events"])
+        decisions += sum(e["kind"] == "steward-decision" for e in batch["events"])
         elapsed += n
     saved = sim.checkpoint()
     replay = Session.resume(json.loads(json.dumps(saved)))
@@ -72,6 +95,11 @@ def run(series, seconds, period, count, pit_cycle=False):
         cars=len(field),
         laps=laps,
         contact_events=contacts,
+        direction_signals=flags,
+        steward_decisions=decisions,
+        checkpoint_bytes=len(
+            json.dumps(saved, separators=(",", ":"), allow_nan=False).encode()
+        ),
         completed_stops=visits,
         queued_entries=queued,
         retired=sum(s["retired"] for s in saved["native"]["states"].values()),
@@ -84,6 +112,11 @@ def run(series, seconds, period, count, pit_cycle=False):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument(
+        "--storm",
+        action="store_true",
+        help="Run the race bulletin and a passing rain front",
+    )
     cli.add_argument("--series", choices=LAYOUTS, default="wec")
     cli.add_argument(
         "--pit-cycle", action="store_true", help="Schedule one service visit per entry"
@@ -111,6 +144,7 @@ if __name__ == "__main__":
                 args.sample_every,
                 args.cars,
                 args.pit_cycle,
+                args.storm,
             )
             for _ in range(args.sessions)
         ]

@@ -1,4 +1,4 @@
-#include "dynamics.hpp"
+#include "world_bindings.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <cmath>
@@ -408,6 +408,7 @@ py::dict encode(const State &x) {
         mind_fields(m, [&](auto name, const auto &v) { prior[name] = v; });
         resting[py::str(std::to_string(idx))] = prior;
     }
+    data["sport"] = sporting_state(x.sport);
     data["resting"] = resting;
     data["parts"] = parts;
     data["stop"] = stop;
@@ -453,6 +454,8 @@ py::dict encode(const State &x) {
 State decode(const py::dict &data, const Vehicle &car, int version) {
     bool legacy = version == 1;
     State x = car.state;
+    if (version >= 5)
+        x.sport = load_sport(data["sport"].cast<py::dict>());
     READ(d);
     READ(v);
     READ(lateral_v);
@@ -548,8 +551,9 @@ State decode(const py::dict &data, const Vehicle &car, int version) {
 #undef WRITE
 } // namespace
 void bind_dynamics(py::module_ &m) {
-    py::class_<Dynamics>(m, "Dynamics")
-        .def(py::init([](const Track &track, const py::dict &conditions, const py::list &field) {
+    py::class_<Dynamics> type(m, "Dynamics");
+    world_methods(type);
+    type.def(py::init([](const Track &track, const py::dict &conditions, const py::list &field) {
                  Conditions env{number(conditions["ambient"]),
                                 number(conditions["track_c"]),
                                 number(conditions["water_mm"]),
@@ -568,6 +572,7 @@ void bind_dynamics(py::module_ &m) {
                  if (conditions.contains("barrier_zones"))
                      env.barrier_zones =
                          conditions["barrier_zones"].cast<std::vector<std::array<double, 2>>>();
+                 configure_world(env, conditions);
                  std::vector<std::pair<Spec, Start>> entries;
                  for (auto item : field) {
                      auto row = item.cast<py::dict>(), start = row["start"].cast<py::dict>();
@@ -633,7 +638,8 @@ void bind_dynamics(py::module_ &m) {
                      row["command"] = encode(o.command);
                      orders.append(row);
                  }
-                 data["version"] = 4;
+                 data["version"] = 5;
+                 data["world"] = world_checkpoint(d);
                  data["tick"] = d.tick();
                  data["states"] = states;
                  data["queue"] = orders;
@@ -641,7 +647,7 @@ void bind_dynamics(py::module_ &m) {
              })
         .def("restore", [](Dynamics &d, const py::dict &checkpoint) {
             int version = checkpoint["version"].cast<int>();
-            if (version < 1 || version > 4)
+            if (version < 1 || version > 5)
                 throw std::invalid_argument("unsupported dynamics checkpoint");
             std::vector<State> states;
             auto saved = checkpoint["states"].cast<py::dict>();
@@ -659,5 +665,7 @@ void bind_dynamics(py::module_ &m) {
                             1., s.stop.crew_fatigue +
                                     (double(tick) - double(s.stop.started) - 1.) * dt / 600.);
             d.restore(tick, std::move(states), queue(checkpoint["queue"].cast<py::list>()));
+            if (version >= 5)
+                load_world(d, checkpoint["world"].cast<py::dict>());
         });
 }

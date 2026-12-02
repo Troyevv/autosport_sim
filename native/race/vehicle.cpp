@@ -23,26 +23,26 @@ double rated_pressure(const Spec &p) {
     double cold = p.kart ? 95. : 145.;
     return cold + (cold + 101.325) * ((p.low_c + p.high_c) * .5 - 20) / 293.15;
 }
-void tyre_temperature(Tyre &t, const Spec &p, const Conditions &env, double work, double speed,
-                      double h, bool on_track) {
+void tyre_temperature(Tyre &t, const Spec &p, double air, const Film &film, double work,
+                      double speed, double h, bool on_track) {
     const double capacity = std::max(1500., 250. * p.warmup_kj / (p.high_c - p.low_c));
     const double conduction = capacity * .07 * (t.surface - t.core);
     const double convection = capacity *
-                              (.00075 + .000025 * speed + .0015 * (on_track ? env.water_mm : 0.)) *
-                              (t.surface - env.ambient);
-    const double contact = on_track ? capacity * .0019 * (t.surface - env.track_c) : 0.;
+                              (.00075 + .000025 * speed + .0015 * (on_track ? film.water : 0.)) *
+                              (t.surface - air);
+    const double contact = on_track ? capacity * .0019 * (t.surface - film.temperature) : 0.;
     // Infrared loss from the exposed tread/sidewall, approximated as a black
     // rubber cylinder (emissivity 0.92). This increases strongly on a hot tyre.
     double area = 2 * std::numbers::pi * p.radius * (p.width * .14 + p.radius * .45);
     double radiation = .92 * 5.670374419e-8 * area *
-                       (square(square(t.surface + 273.15)) - square(square(env.ambient + 273.15)));
+                       (square(square(t.surface + 273.15)) - square(square(air + 273.15)));
     t.surface += h * (work - conduction - convection - contact - radiation) / (capacity * .32);
-    t.core += h * (conduction - capacity * .00065 * (t.core - env.ambient)) / (capacity * .68);
+    t.core += h * (conduction - capacity * .00065 * (t.core - air)) / (capacity * .68);
 }
-void heat_tyre(Tyre &t, const Spec &p, const Conditions &env, const Wheel &wheel, double speed,
-               double roughness, double h) {
+void heat_tyre(Tyre &t, const Spec &p, double air, const Film &film, const Wheel &wheel,
+               double speed, double roughness, double h) {
     const double work = wheel.slip_power;
-    tyre_temperature(t, p, env, work, speed, h, true);
+    tyre_temperature(t, p, air, film, work, speed, h, true);
     double cold = std::max(0., (p.low_c - t.surface) / 35.);
     double hot = std::max(0., (t.surface - p.high_c) / 30.);
     const double duty = std::clamp(work / std::max(250., wheel.load * 1.4), 0., 8.);
@@ -68,7 +68,7 @@ void cool_removed_sets(Vehicle &car, const Conditions &env) {
         double core = 0.;
         double low = car.nominal->low_c + car.spec.service.sets[index].shift;
         for (auto &wheel : wheels) {
-            tyre_temperature(wheel, car.spec, env, 0., 0., dt, false);
+            tyre_temperature(wheel, car.spec, env.ambient, {}, 0., 0., dt, false);
             if (wheel.core < low - 18.)
                 wheel.hot = false;
             core += .25 * wheel.core;
@@ -143,7 +143,19 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     const double direction = s.reversing ? -1. : 1.;
     const double normal_g =
         gravity / std::sqrt(1 + square(frame.grade) + square(frame.section.crossfall));
-    auto aero = aerodynamics(p, v, wake, drs, frame.section.roughness);
+    const double air = env.pavement ? env.pavement->sky(s.cursor).air : env.ambient;
+    const Film film =
+        env.pavement ? env.pavement->sample(s.cursor, s.d) : Film{env.water_mm, 0., env.track_c};
+    r.water = film.water;
+    r.rubber = film.rubber;
+    r.asphalt = film.temperature;
+    r.air = air;
+    r.rain = env.pavement ? env.pavement->sky(s.cursor).rain : 0.;
+    const auto &wind = env.weather;
+    double along = wind.wind_x * frame.forward.x + wind.wind_y * frame.forward.y;
+    double across = wind.wind_y * frame.forward.x - wind.wind_x * frame.forward.y;
+    auto aero = aerodynamics(p, std::hypot(v - along, across), wake, drs, frame.section.roughness);
+    aero.drag *= (v - along) / std::max(.01, std::hypot(v - along, across));
     // Fuel cell sits just behind the nominal CG.
     const double front_share = p.front_weight - .10 * s.fuel / mass;
     const double cg = p.cg_height * (1 - .16 * s.fuel / mass);
@@ -212,6 +224,7 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
             station = std::clamp(station, 0., road.length());
         return road.frame(station).section;
     };
+    std::array<Film, 4> films;
     auto front_section = axle_section((1 - p.front_weight) * p.wheelbase);
     auto rear_section = axle_section(-p.front_weight * p.wheelbase);
     for (int i = 0; i < 4; ++i) {
@@ -224,8 +237,13 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
         w.pressure = pressure_kpa(p, s.tyres[i], i);
         auto material =
             (f ? front_section : rear_section).surface(s.d + (left ? 1 : -1) * p.width * .41);
-        w.mu =
-            tyre_mu(p, s.tyres[i], w.load, w.pressure, env.water_mm, v) * surface_factor(material);
+        auto contact = s.cursor;
+        contact.s += (f ? 1 - p.front_weight : -p.front_weight) * p.wheelbase;
+        films[i] = env.pavement
+                       ? env.pavement->sample(contact, s.d + (left ? 1 : -1) * p.width * .41)
+                       : Film{env.water_mm, 0., env.track_c};
+        w.mu = tyre_mu(p, s.tyres[i], w.load, w.pressure, films[i].water, v) *
+               surface_factor(material) * films[i].adhesion();
         const double capacity = std::max(1., w.mu * w.load);
     }
     for (int i = 0; i < 4; ++i) {
@@ -266,7 +284,7 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
             v * (scrub) + v * (.012 * w.load + .043 * std::abs(w.fy) +
                                (.018 + .010 * std::min(utilisation, 2.)) * std::abs(w.fx) +
                                w.lock * brake_w * .55);
-        heat_tyre(s.tyres[i], p, env, w, v, frame.section.roughness, h);
+        heat_tyre(s.tyres[i], p, air, films[i], w, v, frame.section.roughness, h);
         sum_x += w.fx;
         sum_y += w.fy;
     }
@@ -286,7 +304,7 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     double heat = p.heat_kw * duty + p.gear_heat * (delivered / p.power_kw);
     double rejection = p.radiator_kw * std::min(1., p.inlet * p.cooling / p.radiator_inlet) *
                        std::clamp(.12 + v / 42., .12, 1.22) * aero.airflow *
-                       std::max(0., s.coolant - env.ambient) / 70.;
+                       std::max(0., s.coolant - air) / 70.;
     rejection *= std::clamp((s.coolant - 76.) / 12., .03, 1.);
     s.coolant += h * (heat - rejection) / std::max(12., p.flow_kg_s * 65.);
     double rolling = mass * normal_g *
@@ -306,12 +324,12 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
         bool cold = true;
         for (size_t i : {2u, 3u}) {
             auto tyre = s.tyres[i];
-            tyre.surface = std::max({tyre.surface, tyre.core, env.ambient, env.track_c});
+            tyre.surface = std::max({tyre.surface, tyre.core, air, films[i].temperature});
             cold &= tyre.surface < p.low_c; // hot tyres could recover as they cool
             auto material = rear_section.surface(s.d + (i == 2 ? 1. : -1.) * p.width * .41);
             double load = r.wheels[i].load;
             bound += load * surface_factor(material) *
-                     tyre_mu(p, tyre, load, rated_pressure(p), env.water_mm, 0.);
+                     tyre_mu(p, tyre, load, rated_pressure(p), films[i].water, 0.);
         }
         if (cold) {
             r.launch_bound_n = bound;

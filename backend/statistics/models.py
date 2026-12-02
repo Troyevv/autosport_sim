@@ -36,9 +36,7 @@ class Context(Fields):
     component: Component | None = None
 
 
-class Session(Context):
-    org: Id
-    org_name: Id
+class SessionScope(Context):
     series: Id
     season: Id
     regulation: Id
@@ -48,6 +46,11 @@ class Session(Context):
     track: Id
     layout: Id
     layout_version: Id
+
+
+class Session(SessionScope):
+    org: Id
+    org_name: Id
     entry: Id
     car: Id
 
@@ -57,6 +60,11 @@ class Result(Fields):
     context: Session
     place: Positive | None
     status: Id
+    sporting_regulation: Id | None = Field(default=None, exclude_if=lambda v: v is None)
+    class_place: Positive | None = Field(default=None, exclude_if=lambda v: v is None)
+    completed_laps: Time | None = Field(default=None, exclude_if=lambda v: v is None)
+    adjusted_us: Time | None = Field(default=None, exclude_if=lambda v: v is None)
+    retired: bool | None = Field(default=None, exclude_if=lambda v: v is None)
     crew: list[Id] = Field(min_length=1, max_length=32)
 
     @model_validator(mode="after")
@@ -92,6 +100,8 @@ class SessionEvent(Fields):
     until_us: Time | None = None
     lap: Positive | None = None
     related_event: Id | None = None
+    sporting_regulation: Id | None = Field(default=None, exclude_if=lambda v: v is None)
+    other_entry: Id | None = Field(default=None, exclude_if=lambda value: value is None)
     code: Id
     # Only quantities certified by the producer, with explicit units.
     measurements: list["Measurement"] = Field(default_factory=list, max_length=32)
@@ -101,6 +111,16 @@ class SessionEvent(Fields):
         if self.until_us is not None and self.until_us < self.at_us:
             raise ValueError("Окончание события предшествует началу.")
         return self
+
+
+class RaceNotice(Fields):
+    kind: Literal["weather", "race-control"]
+    context: SessionScope
+    sporting_regulation: Id
+    source_id: Id
+    at_us: Time
+    code: Id
+    measurements: list["Measurement"] = Field(default_factory=list, max_length=32)
 
 
 class Measurement(Fields):
@@ -160,13 +180,15 @@ class Fact(Fields):
     origin: Literal["simulation", "initial"] = "simulation"
     access: Access
     data: Annotated[
-        Result | Lap | SessionEvent | Record | Milestone | Estimate,
+        Result | Lap | SessionEvent | RaceNotice | Record | Milestone | Estimate,
         Field(discriminator="kind"),
     ]
 
     @model_validator(mode="after")
     def policy(self):
         required = {
+            "weather": "public",
+            "race-control": "public",
             "strategy": "internal",
             "technical-event": "technical",
             "financial-event": "internal",

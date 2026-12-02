@@ -44,6 +44,30 @@ void start_work(Vehicle &car, std::int64_t tick, Batch &batch) {
     auto &stop = s.stop;
     const auto &cfg = car.spec.service;
     const auto &jobs = stop.jobs;
+    if (s.sport.serving &&
+        (s.sport.service_kind == Remedy::stop_go || s.sport.service_kind == Remedy::time)) {
+        if (s.sport.flag == 6) {
+            s.sport.hold_until = 0;
+            return;
+        }
+        if (!s.sport.hold_until) {
+            s.sport.hold_until = tick + std::int64_t(std::ceil(s.sport.hold_s / dt));
+            auto &hold = report(car, "penalty-hold", tick, batch);
+            hold.sequence = s.sport.serving;
+            hold.measures = {{"hold_s", s.sport.hold_s}};
+        }
+        if (tick < s.sport.hold_until)
+            return;
+        s.sport.hold_complete = true;
+        if (s.sport.service_kind == Remedy::time) {
+            report(car, "time-hold-complete", tick, batch).sequence = s.sport.serving;
+            return;
+        }
+        if (s.sport.service_kind == Remedy::stop_go) {
+            stop.phase = Phase::release;
+            return;
+        }
+    }
     double wheels = jobs.tyres.empty() ? 0. : cfg.wheel_time;
     double repair = 0.;
     if (jobs.repair)
@@ -209,7 +233,7 @@ double race_station(const Track &track, Cursor p) {
     return track.exit() * (p.s - track.pit_timing()) / (length - track.pit_timing());
 }
 void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double water,
-                       std::int64_t tick, Batch &batch) {
+                       bool weather_stops, std::int64_t tick, Batch &batch) {
     auto &s = car.state;
     const auto &cfg = car.spec.service;
     if (!s.command.automatic || s.retired || !cfg.allowed || s.stop.phase != Phase::track)
@@ -220,10 +244,18 @@ void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double w
         if (i != tyre_set && p.failed && p.wear < 1.)
             req.repair = true;
     }
-    if (s.parts[tyre_set].failed) {
-        double best = -1.;
+    auto capacity = [&](const Compound &set) {
+        double demand = water * car.spec.width * .14 * std::max(28., s.v);
+        return set.grip / (1 + .22 * water + .65 * demand / (1. + car.spec.water_flow * set.drain));
+    };
+    if (!cfg.sets.empty() && (s.parts[tyre_set].failed || weather_stops)) {
+        // A marginal local shower does not justify giving up a serviceable set.
+        double best = s.parts[tyre_set].failed
+                          ? -1.
+                          : capacity(cfg.sets[s.stop.mounted]) * (water < .12 ? 1.06 : 1.15);
         for (size_t i = 0; i < cfg.sets.size(); ++i) {
-            if (int(i) == s.stop.mounted)
+            if (int(i) == s.stop.mounted ||
+                (!s.parts[tyre_set].failed && cfg.sets[i].drain == cfg.sets[s.stop.mounted].drain))
                 continue;
             const auto &wheels =
                 s.removed.contains(int(i)) ? s.removed.at(int(i)) : cfg.sets[i].wheels;
@@ -239,7 +271,7 @@ void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double w
                          v.state.stop.jobs.tyres == cfg.sets[i].serial))
                         available = false;
                 }
-            double grip = water > .5 ? cfg.sets[i].drain : cfg.sets[i].grip;
+            double grip = capacity(cfg.sets[i]);
             if (available && grip > best) {
                 req.tyres = cfg.sets[i].serial;
                 best = grip;
@@ -325,6 +357,10 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
         hold.ignition = false;
         return hold;
     }
+    if (s.sport.hold_until && !s.sport.hold_complete &&
+        (s.v >= .45 || std::abs(s.d - cfg.offset) >= car.spec.width * .6 ||
+         std::abs(s.cursor.s - cfg.bay) > car.spec.length * .5))
+        s.sport.hold_until = 0;
     if (stop.phase == Phase::track)
         return input;
     double len = track.ribbon(Road::circuit).length();
@@ -347,7 +383,7 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
     if (stop.phase == Phase::release) {
         // Check the approaching fast lane over the time required to clear the bay.
         for (const auto &v : field) {
-            if (&v == &car || v.state.cursor.road != Road::pit ||
+            if (&v == &car || v.state.sport.removed || v.state.cursor.road != Road::pit ||
                 v.state.stop.phase == Phase::working || v.state.stop.phase == Phase::release)
                 continue;
             double gap = s.cursor.s - v.state.cursor.s;
@@ -380,7 +416,7 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
         bool occupied = false;
         double leader_speed = 0.;
         for (const auto &v : field) {
-            if (&v == &car || v.state.cursor.road != Road::pit)
+            if (&v == &car || v.state.sport.removed || v.state.cursor.road != Road::pit)
                 continue;
             double gap = v.state.cursor.s - s.cursor.s;
             if (gap <= 0)
@@ -404,8 +440,12 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
                 report(car, "pit-queue", tick, batch);
             stop.waiting = true;
             stop.queue_s += dt;
-        } else if (!occupied && std::abs(cfg.bay - s.cursor.s) < .35 && s.v < .45 &&
-                   std::abs(s.d - cfg.offset) < .9) {
+        } else if (!occupied && s.v < .45 &&
+                   ((std::abs(cfg.bay - s.cursor.s) < .35 && std::abs(s.d - cfg.offset) < .9) ||
+                    (s.cursor.s > cfg.bay && s.cursor.s - cfg.bay < car.spec.length * .5 &&
+                     std::abs(s.d - cfg.offset) < car.spec.width * .6))) {
+            // A shunt can push a stopped car past the marks. The bay crew
+            // can still reach it while its footprint straddles the work area.
             if (tick >= stop.ready)
                 start_work(car, tick, batch);
             return hold;
@@ -419,7 +459,7 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
         if (to_line < 0.)
             projected = circuit.project(car.frame.point);
         for (const auto &v : field) {
-            if (&v == &car)
+            if (&v == &car || v.state.sport.removed)
                 continue;
             const auto &other = v.state;
             double clearance = (car.spec.length + v.spec.length) * .5 + 1.;
@@ -510,7 +550,18 @@ void pit_progress(const Track &track, Vehicle &car, Cursor from, std::int64_t ti
     }
     if (s.cursor.road == Road::pit) {
         stop.entered = tick;
-        stop.phase = Phase::inbound;
+        stop.phase =
+            s.sport.service_kind == Remedy::drive_through ? Phase::outbound : Phase::inbound;
+        bool neutral = s.sport.flag == 4 || s.sport.flag == 5 || s.sport.flag == 6;
+        if (neutral && (s.sport.service_kind == Remedy::drive_through ||
+                        s.sport.service_kind == Remedy::stop_go)) {
+            stop.phase = Phase::outbound;
+            report(car, "penalty-deferred", tick, batch, "neutralised-entry").sequence =
+                s.sport.serving;
+            s.sport.serving = 0;
+            s.sport.service_kind = Remedy::none;
+            s.sport.hold_s = 0.;
+        }
         double left = track.entry() - from.s;
         if (left < 0)
             left += length;

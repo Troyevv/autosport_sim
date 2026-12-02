@@ -37,7 +37,8 @@ std::vector<Seen> observe(const Vehicle &ego, const std::vector<Vehicle> &field,
     for (const auto &v : field) {
         bool joining =
             v.state.cursor.road == Road::pit && v.state.cursor.s >= v.merge_pit - v.spec.length;
-        if (&ego == &v || (v.state.cursor.road != s.cursor.road && !joining))
+        if (v.state.sport.removed || &ego == &v ||
+            (v.state.cursor.road != s.cursor.road && !joining))
             continue;
         const auto &t = v.state;
         double ds = std::remainder(t.cursor.s - s.cursor.s, length);
@@ -200,6 +201,8 @@ Intent decide(const Vehicle &c, const Scene &scene, double base, double bend, Cl
     double inside = bend < 0 ? -1. : 1.;
     if (s.command.flag == 2)
         return {Tactic::pit, base};
+    if (s.sport.flag > 0 && s.sport.flag != 3)
+        return {Tactic::pursue, base};
     if (s.command.flag == 1 || !m.formation_done)
         return {Tactic::formation, c.grid_offset};
     double edge = s.d > 0 ? c.frame.section.left - s.d : c.frame.section.right + s.d;
@@ -386,7 +389,8 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
         return;
     const auto &p = car.spec.driver;
     const auto &road = track.ribbon(Road::circuit);
-    auto obs = observe(car, field, road.length(), env.water_mm);
+    double water = env.pavement ? env.pavement->sample(s.cursor, s.d).water : env.water_mm;
+    auto obs = observe(car, field, road.length(), water);
     auto scene = assess(obs, car);
     if (scene.rear && -scene.rear->ds < scene.rear->half_length + 3 && scene.rear->speed > s.v) {
         m.rival = scene.rear->id;
@@ -413,7 +417,7 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
     double response = unit(seconds * (2 + p.feedback + 2 * m.attention) / (1 + m.tension));
     m.radio_line += response * (s.command.preference - m.radio_line);
     m.radio_deploy += response * (s.command.deploy - m.radio_deploy);
-    update_person(car, scene, seconds, env.water_mm, tick, b);
+    update_person(car, scene, seconds, water, tick, b);
     m.next_scan = tick + 5 + int(5 * (1 - m.attention) + 2 * draw(m));
     if (!m.started && m.formation_done && tick >= m.release_tick) {
         if (m.stalled) {
@@ -453,6 +457,31 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
                               scene.target->ds > 22 + .7 * s.v || s.command.flag != 0)) {
         abort_attack(car, tick, b);
         scene.target = nullptr;
+    }
+    // Compare visible tread paths over the reaction horizon. Quantised optical
+    // observations do not disclose the next weather front or distant sectors.
+    double dry_base = base;
+    if (env.pavement && water > .03) {
+        double best = -1e9;
+        for (int j = -1; j <= 8; ++j) {
+            double d = j < 0 ? std::clamp(dry_base, lo, hi) : std::lerp(lo, hi, j / 8.);
+            double score = -.013 * std::abs(d - dry_base) - .007 * std::abs(d - s.d);
+            for (double t : {.3, .6, 1.}) {
+                auto ahead = s.cursor;
+                ahead.s += t * std::min(s.v * horizon + 5., 55.);
+                auto film = env.pavement->sample(ahead, d);
+                double mm = .1 * std::round(10 * film.water);
+                score +=
+                    film.adhesion() /
+                    (1 + mm * (.22 + .65 * car.spec.width * .14 * s.v /
+                                         (1 + car.spec.water_flow * car.spec.compound_drain))) /
+                    3;
+            }
+            if (score > best) {
+                best = score;
+                base = d;
+            }
+        }
     }
     Intent intent = decide(car, scene, base, bend, tick);
     if (intent.mode == Tactic::pit) {
@@ -523,11 +552,12 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
     // Limit lane change rate even when the cost minimum changes sides.
     double max_change = seconds * (car.spec.kart ? 2.2 : 3.8) * (1.3 - .45 * p.smooth);
     m.lane += std::clamp(path.lane - m.lane, -max_change, max_change);
+    solo = solo && std::abs(dry_base - base) < .05;
     if (solo)
         m.lane = s.d;
     m.blend = solo ? 0 : 1;
     m.speed_limit = 150;
-    if (!solo || intent.mode == Tactic::damaged || care > .35) {
+    if (!solo || water > .03 || intent.mode == Tactic::damaged || care > .35) {
         // Braking envelope along the chosen offset, sampled over a local horizon.
         // For a parallel arc k_d=k/(1-k*d). Use the conservative envelope at
         // both the current and planned offset while crossing between them.
@@ -543,6 +573,20 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
             double factor = std::max(.35, std::min(1 - k * s.d, 1 - k * path.lane));
             double turn = std::abs(k) / factor;
             auto aero = aerodynamics(car.spec, s.v, m.wake, false, f.section.roughness);
+            if (env.pavement && water > .03) {
+                auto at = s.cursor;
+                at.s += ds;
+                auto film = env.pavement->sample(at, path.lane);
+                double observed = .1 * std::round(film.water * 10);
+                double capacity = car.spec.water_flow * car.spec.compound_drain + 1.;
+                double swept = car.spec.width * .14 * s.v;
+                auto wet_factor = [&](double mm) {
+                    return std::max(.23, 1 / (1 + .22 * mm + .65 * mm * swept / capacity));
+                };
+                mu = (car.profile.grip_bin + .3) / 10. * wet_factor(observed) /
+                     wet_factor(.25 * std::round(4 * water)) * film.adhesion() *
+                     (.78 + .16 * m.grip_estimate);
+            }
             double lateral = mu * (gravity + aero.lift / mass) * heat_budget;
             // Off the proposed line a driver must reserve tyre force for correcting it.
             if (std::abs(s.d - base) > car.spec.width * .6 || close >= 2)

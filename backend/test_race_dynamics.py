@@ -85,9 +85,9 @@ def test_cross_platform_reference_and_requested_gears():
     ][CAR]
     final = data[-1]
     for key, reference in (
-        ("distance_m", 57.09438686),
-        ("speed_m_s", 58.28757113),
-        ("fl_surface_c", 95.64512374),
+        ("distance_m", 57.09461202),
+        ("speed_m_s", 58.28805974),
+        ("fl_surface_c", 95.64512639),
     ):
         assert final[INDEX[key]] == pytest.approx(reference, abs=1e-4, rel=0)
     s = Session(MONZA, [vehicle(v=15)])

@@ -7,7 +7,7 @@ from itertools import islice
 
 from ..domain import RuleError
 from ..storage import dump
-from .models import Batch, Fact, Lap, Result, Session
+from .models import Batch, Fact, Lap, Result, Session, SessionScope
 
 COLUMNS = "career,source,key,kind,day,origin,access,owner,person,org,series,season,layout,session,program,manufacturer,track,layout_version,context_id,body"
 INSERT = f"INSERT INTO stat_fact({COLUMNS}) VALUES({','.join('?' for _ in COLUMNS.split(','))})"
@@ -113,7 +113,7 @@ def bind_context(db, cid, origin, ctx):
                 )
             elif not _legacy_race_identity(current, old):
                 raise RuleError("Экземпляр уже связан с другой спецификацией.", 409)
-    if not isinstance(ctx, Session):
+    if not isinstance(ctx, SessionScope):
         return
 
     scope = dump(ctx.model_dump(include=SESSION_FIELDS))
@@ -126,6 +126,8 @@ def bind_context(db, cid, origin, ctx):
     elif saved[0] != scope:
         raise RuleError("Идентификатор сессии связан с другим этапом или версией.", 409)
 
+    if not isinstance(ctx, Session):
+        return
     key = (cid, origin, ctx.session, ctx.entry)
     dimensions = (ctx.car, ctx.org, ctx.program)
     existing = db.execute(
