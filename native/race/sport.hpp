@@ -54,6 +54,8 @@ struct SportingState {
     Remedy service_kind{};
     double hold_s{};
     double delta{}, outside_at{}, outside_rank{}, finish{-1};
+    double legal_path_lower_m{}, excursion_driven_m{};
+    std::int64_t left_tick{};
     std::int64_t hold_until{}, finish_laps{}, released_at{-1000};
     std::int64_t stranded_since{-1};
     double stranded_distance{}, start_progress{};

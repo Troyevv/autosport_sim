@@ -616,6 +616,8 @@ void Dynamics::officiate(size_t first, Batch &batch, const std::vector<size_t> &
         if (off && !sp.outside) {
             sp.outside_rank = s.mind.position;
             sp.outside_at = progress(c);
+            sp.left_tick = tick_ + 1;
+            sp.legal_path_lower_m = sp.excursion_driven_m = 0.;
             sp.outside_peer = rank > 0 && cars_[order[rank - 1]].state.cursor.road == Road::circuit
                                   ? cars_[order[rank - 1]].spec.id
                                   : "";
@@ -629,6 +631,11 @@ void Dynamics::officiate(size_t first, Batch &batch, const std::vector<size_t> &
             investigate(c, peer, "track-limits",
                         {{"excursions", double(++sp.limits)},
                          {"gained_places", double(gain)},
+                         {"legal_path_lower_m", sp.legal_path_lower_m},
+                         {"driven_m", sp.excursion_driven_m},
+                         {"shortened_by_m",
+                          std::max(0., sp.legal_path_lower_m - sp.excursion_driven_m)},
+                         {"excursion_s", (tick_ + 1 - sp.left_tick) * dt},
                          {"left_at_m", sp.outside_at},
                          {"rejoined_at_m", progress(c)}},
                         batch);
@@ -781,6 +788,8 @@ void Dynamics::restore_world(std::vector<Pavement::Strip> strips,
         for (const auto &a : {sp.previous, sp.recent})
             valid(a.tick >= -1 && a.tick <= tick_ && std::isfinite(a.progress) &&
                   std::isfinite(a.offset) && a.speed >= 0 && a.speed <= 200);
+        valid(sp.left_tick >= 0 && sp.left_tick <= tick_ && std::isfinite(sp.legal_path_lower_m) &&
+              std::isfinite(sp.excursion_driven_m) && sp.excursion_driven_m >= 0);
         valid(sp.stranded_since >= -1 && sp.stranded_since <= tick_ && sp.stranded_distance >= 0 &&
               sp.stranded_distance <= c.state.distance);
         valid(sp.released_at >= -1000 && sp.released_at <= tick_ && sp.hold_until >= 0 &&

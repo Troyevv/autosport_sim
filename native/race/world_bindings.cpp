@@ -37,6 +37,9 @@ template <class T, class F> void sporting_fields(T &s, F f) {
     f("serving", s.serving);
     f("delta", s.delta);
     f("outside_at", s.outside_at);
+    f("legal_path_lower_m", s.legal_path_lower_m);
+    f("excursion_driven_m", s.excursion_driven_m);
+    f("left_tick", s.left_tick);
     f("outside_rank", s.outside_rank);
     f("finish", s.finish);
     f("start_progress", s.start_progress);

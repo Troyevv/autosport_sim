@@ -732,6 +732,20 @@ void Dynamics::step(Batch &batch) {
         }
         if (s.sport.removed)
             continue;
+        if (s.sport.outside && s.cursor.road == Road::circuit && st.origin.road == Road::circuit) {
+            const auto frame = road.frame(st.origin.s);
+            const double advance = forward_delta(st.origin, s, len);
+            // Longitudinal metric of the shortest permitted offset in this cross-section.
+            // Allow one corner of the entire footprint to remain on the pavement, at any yaw.
+            const double inner = frame.curvature >= 0 ? frame.section.left : frame.section.right;
+            const double outer = frame.curvature >= 0 ? frame.section.right : frame.section.left;
+            const double radius = .5 * std::hypot(car.spec.width, car.spec.length);
+            const double k = std::abs(frame.curvature);
+            const double metric =
+                advance >= 0 ? std::max(.35, 1 - k * (inner + radius)) : 1 + k * (outer + radius);
+            s.sport.legal_path_lower_m += advance * metric;
+            s.sport.excursion_driven_m += s.distance - st.initial_distance;
+        }
         pavement_.passage(s.cursor, s.d, car.spec.width,
                           std::max(0., s.distance - st.initial_distance), car.reading.wheelspin);
         pit_progress(track_, car, st.origin, tick_ + 1, batch);

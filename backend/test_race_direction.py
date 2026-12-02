@@ -478,3 +478,40 @@ def test_wec_fcy_bulletin_differs_from_formula_and_requires_finish():
         e["kind"] == "flag" and e["cause"] == "full-course-yellow" for e in events
     )
     assert replay.race_control()["flags"]["wec-6"] == 4
+
+
+def test_excursion_evidence_distinguishes_a_shortcut_from_running_wide():
+    # The same entry drives through two surveyed corners of Monza without rivals.
+    # Both runs cross the white line. Only the inside path saves physical distance.
+    for station, offset, speed, steering, return_at, shortcut in [
+        (2799, -2.8, 42, -0.4485, 44, True),
+        (882, -2, 29, -0.5, 75, False),
+    ]:
+        s = Session(
+            MONZA, [vehicle(s=station, d=offset, v=speed)], kind="race", weather={}
+        )
+        s.schedule(
+            [
+                (0, CAR, Command(automatic=False, throttle=0.2, steer=steering)),
+                (return_at, CAR, Command()),
+            ]
+        )
+        s.advance(64, sample_every=0)
+        cp = saved(s)
+        sport = cp["native"]["states"][CAR]["sport"]
+        assert sport["outside"] and sport["excursion_driven_m"] > 0
+        restored = Session.resume(cp)
+        batch = s.advance(400, sample_every=5)
+        assert batch == restored.advance(400, sample_every=5)
+        case = next(
+            e
+            for e in batch["events"]
+            if e["kind"] == "investigation" and e["cause"] == "track-limits"
+        )
+        evidence = case["measurements"]
+        assert evidence["gained_places"] == 0 and evidence["driven_m"] > 20
+        assert (
+            evidence["shortened_by_m"] > 1
+            if shortcut
+            else evidence["shortened_by_m"] == 0
+        )
