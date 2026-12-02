@@ -49,6 +49,9 @@ class SessionScope(Context):
 
 
 class Session(SessionScope):
+    technical_regulation: Id | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     org: Id
     org_name: Id
     entry: Id

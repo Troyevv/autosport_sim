@@ -481,3 +481,30 @@ def test_mechanics_replace_unserviceable_stock_before_release(career):
     native = cp["native"]["states"][eid]
     assert native["stop"]["crew_fatigue"] > service["fatigue"]
     assert native["distance"] == pytest.approx(0, abs=0.1)
+
+
+def test_multiclass_practice_records_one_session_with_two_regulations(career):
+    cid, state, world, _ = career
+    event = next(e for e in world["events"] if e["id"] == "2025-wec-r04")
+    state["date"] = event["start"]
+    entries = ["wec-10", "wec-5"]
+    w = preparation.prepare(state, world, event, "auto", entries=entries)
+    facts = preparation.run_session(state, world, w, 10)
+    ctx = preparation.contexts_for(world, Session.resume(w["active"]["checkpoint"]))
+    assert len({c.technical_regulation for c in ctx.values()}) == 2
+    with storage.transaction(True) as db:
+        for c in ctx.values():
+            archive.bind_context(db, cid, "simulation", c)
+        archive.record(db, cid, Batch(facts=facts))
+        assert (
+            db.execute(
+                "SELECT count(*) FROM stat_session WHERE career=?", (cid,)
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            db.execute(
+                "SELECT count(*) FROM stat_entry WHERE career=?", (cid,)
+            ).fetchone()[0]
+            == 2
+        )

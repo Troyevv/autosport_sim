@@ -573,7 +573,7 @@ class Session:
             context.entry,
             context.org,
             context.series,
-            context.regulation,
+            context.technical_regulation or context.regulation,
             context.layout,
             context.layout_version,
             context.session_kind,
@@ -589,6 +589,11 @@ class Session:
         ):
             raise ValueError("Telemetry context differs from frozen admission")
 
+        if (
+            context.technical_regulation
+            and context.regulation != self._config["sporting_rules"]["id"]
+        ):
+            raise ValueError("Sporting regulation differs from the session bulletin")
         crew = vehicle["service"]["drivers"]
         driver = crew[driver_index]["id"] if crew else None
         if (
