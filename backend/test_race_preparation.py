@@ -428,6 +428,12 @@ def test_sporting_no_time_reverse_and_first_round_review():
     )
     review = qualifying.admission_review(first, rows, False)
     assert review == {"c": "107-percent", "d": "no-time"}
+    class_heat = qualifying.stage("Hypercar-Q", 30, grid="Hypercar") | {"series": "wec"}
+    class_review = qualifying.admission_review(class_heat, rows, False)
+    assert class_review == {"d": "no-time"}
+    assert qualifying.grids(
+        "wec", [dict(stage=class_heat, order=rows, admission_review=class_review)]
+    )["race"] == ["a", "b", "c"]
     assert qualifying.admission_review(first, rows, True) == {"d": "no-time"}
     assert qualifying.grids(
         "f1", [dict(stage=first, order=rows, admission_review=review)]

@@ -151,7 +151,9 @@ def classify(results):
 
 
 def admission_review(stage, order, wet):
-    """F1 first-round non-qualifiers require a separate stewards' decision."""
+    """Keep first-round non-qualifiers pending an explicit sporting decision."""
+    if stage.get("series") == "wec" and stage["name"].endswith("-Q"):
+        return {row["entry"]: "no-time" for row in order if not row["times"]}
     if stage.get("series") != "f1" or stage["name"] not in {"Q1", "SQ1"}:
         return {}
     best = next((row["times"][0][0] for row in order if row["times"]), None)
