@@ -294,7 +294,7 @@ def post_payroll(state, target):
             )
 
 
-def apply(state, catalog, action, payload=None):
+def apply(state, catalog, action, payload=None, *, recorder=None):
     from . import lineup
 
     if "lineup" in state:
@@ -358,6 +358,22 @@ def apply(state, catalog, action, payload=None):
     office = setup["org"] + ":" + setup["role"]
     if occupant_on(state["seats"][office], state["date"]) != state["player_id"]:
         raise RuleError("Действующее назначение не даёт полномочий.", 403)
+    if action.startswith("practice-"):
+        from .race.preparation import command
+
+        try:
+            facts = command(state, catalog, action, payload, recorder=recorder)
+        except RuleError:
+            raise
+        except ValueError as error:
+            raise RuleError(str(error)) from error
+        state["revision"] += 1
+        return facts
+
+    if action == "advance" and any(
+        w["active"] for w in state.get("race_preparation", {}).values()
+    ):
+        raise RuleError("Завершите текущую сессию перед сменой даты.")
     from .finance import market, budget
 
     from .finance import facilities

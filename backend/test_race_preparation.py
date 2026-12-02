@@ -1,0 +1,200 @@
+import json
+from copy import deepcopy
+
+import pytest
+
+from . import components, service, storage
+from .catalog import lineup_for
+from .domain import RuleError
+from .race import preparation, qualifying
+from .race.practice_engineering import compare, correlate
+from .race.session import Command, PitRequest, Session
+from .statistics import facts as archive
+from .statistics.models import Batch
+
+MCLAREN = "team-mclaren-formula-1-team"
+MONZA = "2025-f1-r16"
+
+
+@pytest.fixture
+def career(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOSPORT_DATA_DIR", str(tmp_path))
+    c = service.create(
+        service.CareerInput(
+            name="Испытания", role="manager", org=MCLAREN, series="f1", seed=42
+        )
+    )
+    with storage.transaction() as db:
+        state = storage.checkpoint(db, c["id"])
+    world = lineup_for(state)
+    event = next(e for e in world["events"] if e["id"] == MONZA)
+    state["date"] = event["start"]
+    return c["id"], state, world, event
+
+
+def test_meeting_real_stops_replay_timing_and_sealed_grid(career):
+    cid, state, world, event = career
+    field = ["f1-1", "f1-4"]
+    w = preparation.prepare(state, world, event, "manual", entries=field)
+    for eid in field:
+        car = w["entries"][eid]
+        brief = car["brief"]
+        assert (
+            brief["engineer"] in state["people"]
+            and brief["mechanic"] in state["people"]
+        )
+        assert len({r["priority"] for r in brief["opinions"]}) > 1
+        if car["org"] == MCLAREN:
+            with pytest.raises(RuleError):
+                preparation.run_session(state, world, w, 5)
+            preparation.decide(
+                state,
+                w,
+                preparation.Decision(
+                    event=MONZA, entry=eid, decision="approve", priority="pace"
+                ),
+            )
+        else:
+            assert car["control"] == "auto"
+            with pytest.raises(RuleError):
+                preparation.decide(
+                    state,
+                    w,
+                    preparation.Decision(event=MONZA, entry=eid, decision="delegate"),
+                )
+    assert preparation.prepare(state, world, event, "manual") is w
+    assert len(set(v["brief"]["engineer"] for v in w["entries"].values())) == 2
+    # The event bulletin for this integration fixture has one free practice before Q1.
+    w["schedule"] = [w["schedule"][0], *w["schedule"][3:]]
+    facts = preparation.run_session(state, world, w, 400)
+    assert w["active"]
+    restored = json.loads(json.dumps(w, allow_nan=False))
+    other = deepcopy(state)
+    other["race_preparation"][event["id"]] = restored
+    uninterrupted = preparation.run_session(state, world, w, 1000)
+    split = preparation.run_session(other, world, restored, 50)
+    split += preparation.run_session(other, world, restored, 950)
+    assert split == uninterrupted
+    assert restored == w
+    facts.extend(uninterrupted)
+    assert w["stage"] == 1
+    for row in w["entries"].values():
+        assert row["jobs"][0]["status"] == "fitting"
+        assert row["reports"][0]["hypothesis"] == row["jobs"][0]["setup"]
+        assert any(
+            l["clean"] and l["setup"] == row["jobs"][0]["setup"]
+            for l in row["reports"][0]["laps"]
+        )
+        if row["reports"][0]["decision"] == "worse":
+            assert row["jobs"][-1]["status"] == "rollback" and row["setup"]["wing"] == 1
+    while w["stage"] < len(w["schedule"]):
+        facts.extend(preparation.run_session(state, world, w, 14400))
+    assert w["grids"]["Q"] and w["locked"]
+    assert any(f.data.kind == "entry-result" and f.data.adjusted_us for f in facts)
+    with storage.transaction(True) as db:
+        for _ in range(2):
+            for i in range(0, len(facts), 512):
+                archive.record(db, cid, Batch(facts=facts[i : i + 512]))
+        assert (
+            db.execute(
+                "SELECT count(*) FROM stat_laps WHERE career=?", (cid,)
+            ).fetchone()[0]
+            >= 2
+        )
+    eid = next(iter(w["locked"]))
+    with pytest.raises(ValueError, match="Parc ferme"):
+        Session.for_event(
+            state, MONZA, [eid], kind="race", options={eid: dict(setup={"wing": 1.13})}
+        )
+    with pytest.raises(RuleError, match="закрытом парке"):
+        components.install(
+            state,
+            world,
+            components.Install(entry=eid, instance="spare"),
+            w["entries"][eid]["org"],
+        )
+    assert all(
+        "samples" not in r for r in preparation.view(state, MONZA)["entries"].values()
+    )
+    assert all(
+        row["org"] == MCLAREN
+        for row in preparation.view(state, MONZA)["entries"].values()
+    )
+
+
+def test_wet_abstention_component_identity_and_measured_residual():
+    a = dict(
+        clean=True,
+        wet=False,
+        driver="driver-a",
+        compound="slick",
+        fuel=12.0,
+        asphalt=29.0,
+        traffic=0.12,
+        seconds=95.0,
+        session="A",
+        lift_area=2.0,
+        setup={"wing": 1.0},
+        manifest={"floor": "serial-a"},
+    )
+    b = dict(
+        a, seconds=94.5, session="B", lift_area=2.5, manifest={"floor": "serial-b"}
+    )
+    pair = dict(
+        report="tunnel-1",
+        method="tunnel",
+        metric="lift_area_m2",
+        axis="floor",
+        a="serial-a",
+        b="serial-b",
+        predicted=0.2,
+        uncertainty=0.02,
+    )
+    assert compare(a, b) == "better" and compare(b, a) == "worse"
+    assert correlate(pair, a, b)["residual"] == pytest.approx(0.3)
+    for contaminated in [
+        dict(b, wet=True),
+        dict(b, fuel=35),
+        dict(b, driver="sub"),
+        dict(b, manifest=a["manifest"]),
+    ]:
+        assert correlate(pair, a, contaminated)["status"] == "inconclusive"
+
+
+def test_sporting_formats_tied_time_and_class_progression():
+    order = qualifying.classify(
+        {
+            "slow": [[96000000, 200]],
+            "early": [[95000000, 190]],
+            "late": [[95000000, 191]],
+            "none": [],
+        }
+    )
+    assert [r["entry"] for r in order] == ["early", "late", "slow", "none"]
+    stages = qualifying.schedule(dict(series="wec", kind="round", format="6h"))
+    hyper = [s for s in stages if s["category"] == "Hypercar"]
+    entries = {
+        str(i): dict(category="Hypercar" if i < 13 else "LMGT3") for i in range(25)
+    }
+    times = {
+        e: [[90000000 + int(e), 100000000]]
+        for e in qualifying.admitted(hyper[0], entries, None)
+    }
+    promoted = qualifying.admitted(
+        hyper[1], entries, dict(stage=hyper[0], order=qualifying.classify(times))
+    )
+    assert promoted == list(map(str, range(10)))
+    assert [
+        s["name"]
+        for s in qualifying.schedule(dict(kind="round", series="f1", format="sprint"))
+    ] == ["FP1", "SQ1", "SQ2", "SQ3", "Q1", "Q2", "Q3"]
+
+
+def test_native_forbids_setup_order_in_qualifying():
+    from .race.vehicles import opening_vehicle
+
+    s = Session(
+        "monza:gp", [opening_vehicle("f1-1")], kind="qualifying", pit_release=True
+    )
+    with pytest.raises(ValueError):
+        s.schedule([(0, "f1-1", Command(service=PitRequest(wing=1.08)))])

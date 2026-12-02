@@ -1,0 +1,156 @@
+"""2025 timing bulletins. All times and all promotions use crossings from the native field."""
+
+from itertools import zip_longest
+
+
+def schedule(event):
+    series = event["series"]
+    if event["kind"] == "testing":
+        return [stage("Test", 4 * 60, kind="test")]
+    practice = {
+        "f1": [60] * (1 if event["format"] == "sprint" else 3),
+        "f2": [45],
+        "f3": [45],
+        "dtm": [55, 55],
+        "wec": [90, 90, 60],
+        "freca": [50, 50],
+        "f4-it": [40, 40],
+        "f4-gb": [40, 40],
+        "f4-es": [40],
+    }[series]
+    stages = [
+        stage(f"FP{i}", minutes, kind="practice")
+        for i, minutes in enumerate(practice, 1)
+    ]
+    if series == "f1":
+        for group, minutes in (
+            [("SQ", (12, 10, 8))] if event["format"] == "sprint" else []
+        ) + [("Q", (18, 15, 12))]:
+            for i, duration in enumerate(minutes):
+                stages.append(
+                    stage(
+                        group + str(i + 1), duration, grid=group, advance=(15, 10, 0)[i]
+                    )
+                )
+    elif series == "wec":
+        le_mans = event["format"] == "24h"
+        for category in ("LMGT3", "Hypercar"):
+            grid = category
+            phases = (
+                [("Q", 30, 15), ("H1", 20, 10), ("H2", 15, 0)]
+                if le_mans
+                else [("Q", 12, 10), ("Hyperpole", 10, 0)]
+            )
+            for name, minutes, take in phases:
+                stages.append(
+                    stage(
+                        f"{category}-{name}",
+                        minutes,
+                        grid=grid,
+                        category=category,
+                        advance=take,
+                    )
+                )
+    elif series == "freca" or (
+        series in {"f2", "f3"} and event["track_id"] == "circuit-de-monaco"
+    ):
+        for i in range(2 if series == "freca" else 1):
+            for group in range(2):
+                stages.append(
+                    stage(
+                        f"Q{i + 1}-{'AB'[group]}",
+                        15 if series == "freca" else 16,
+                        grid=f"Q{i + 1}",
+                        group=group,
+                    )
+                )
+    else:
+        minutes = {
+            "f2": [30],
+            "f3": [30],
+            "dtm": [20, 20],
+            "f4-es": [20, 20],
+            "f4-gb": [20],
+            "f4-it": [15, 15],
+        }[series]
+        for i, limit in enumerate(minutes, 1):
+            stages.append(stage(f"Q{i}", limit, grid=f"Q{i}"))
+    return stages
+
+
+def stage(
+    name, minutes, *, kind="qualifying", grid=None, category=None, advance=0, group=None
+):
+    return dict(
+        name=name,
+        kind=kind,
+        seconds=minutes * 60,
+        grid=grid,
+        category=category,
+        advance=advance,
+        group=group,
+    )
+
+
+def admitted(stage, entries, previous):
+    ids = sorted(
+        e
+        for e, row in entries.items()
+        if not stage["category"] or row["category"] == stage["category"]
+    )
+    if stage["group"] is not None:
+        return ids[stage["group"] :: 2]
+    if (
+        previous
+        and previous["stage"]["advance"]
+        and previous["stage"]["grid"] == stage["grid"]
+    ):
+        return [r["entry"] for r in previous["order"] if r["times"]][
+            : previous["stage"]["advance"]
+        ]
+    return ids
+
+
+def classify(results):
+    def key(row):
+        return (
+            (*row["times"][0], row["entry"])
+            if row["times"]
+            else (float("inf"), 0, row["entry"])
+        )
+
+    return sorted(
+        (dict(entry=e, times=sorted(times)) for e, times in results.items()), key=key
+    )
+
+
+def grids(series, history):
+    grids = {}
+    for heat in history:
+        stage = heat["stage"]
+        if stage["kind"] != "qualifying":
+            continue
+        grid = stage["grid"]
+        order = heat["order"]
+        previous = grids.get(grid, [])
+        if stage["group"] == 1:
+            groups = sorted(
+                (previous, order),
+                key=lambda g: next(
+                    (r["times"][0][0] for r in g if r["times"]), float("inf")
+                ),
+            )
+            grids[grid] = [r for pair in zip_longest(*groups) for r in pair if r]
+        else:
+            advanced = {r["entry"] for r in order}
+            grids[grid] = order + [r for r in previous if r["entry"] not in advanced]
+    result = {k: [r["entry"] for r in rows] for k, rows in grids.items()}
+    if series in {"f2", "f3", "f4-gb"} and "Q1" in result:
+        grid = result["Q1"]
+        reverse = 10 if series == "f2" else 12
+        result["sprint" if series != "f4-gb" else "R2"] = (
+            grid[:reverse][::-1] + grid[reverse:]
+        )
+    if series == "wec":
+        result["race"] = result.get("Hypercar", []) + result.get("LMGT3", [])
+    return result

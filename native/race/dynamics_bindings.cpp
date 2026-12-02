@@ -207,15 +207,18 @@ Spec specification(const py::dict &data) {
 ServiceRequest jobs(const py::dict &data) {
     ServiceRequest x{};
     READ(box);
+    if (data.contains("garage")) READ(garage);
     READ(repair);
     READ(driver);
     READ(tyres);
     READ(fuel);
+    if (data.contains("wing")) READ(wing);
+    if (data.contains("bias")) READ(bias);
     return x;
 }
 py::dict encode(const ServiceRequest &x) {
-    return py::dict("box"_a = x.box, "repair"_a = x.repair, "driver"_a = x.driver,
-                    "tyres"_a = x.tyres, "fuel"_a = x.fuel);
+    return py::dict("box"_a = x.box, "garage"_a = x.garage, "repair"_a = x.repair, "driver"_a = x.driver,
+                    "tyres"_a = x.tyres, "fuel"_a = x.fuel, "wing"_a = x.wing, "bias"_a = x.bias);
 }
 Control command(const py::dict &data) {
     Control x;
@@ -334,6 +337,8 @@ ServiceConfig service(const py::dict &row) {
     READ(fatigue);
     READ(allowed);
     READ(serial_fuel);
+    if (data.contains("garage_access")) READ(garage_access);
+    if (data.contains("setup_work")) READ(setup_work);
     auto fitted = data["fitted"].cast<py::dict>();
     for (int i = 0; i < slot_count; ++i) {
         if (!fitted.contains(slots[i]))
@@ -416,6 +421,8 @@ py::dict encode(const State &x) {
     data["road"] = int(x.cursor.road);
     WRITE(retired);
     WRITE(technical_sequence);
+    WRITE(fitted_wing);
+    WRITE(fitted_bias);
     WRITE(d);
     WRITE(v);
     WRITE(lateral_v);
@@ -454,6 +461,7 @@ py::dict encode(const State &x) {
 State decode(const py::dict &data, const Vehicle &car, int version) {
     bool legacy = version == 1;
     State x = car.state;
+    if (version >= 7) { READ(fitted_wing); READ(fitted_bias); }
     if (version >= 5)
         x.sport = load_sport(data["sport"].cast<py::dict>(), version);
     READ(d);
@@ -586,7 +594,7 @@ void bind_dynamics(py::module_ &m) {
                                           Start{number(start["s"]), number(start["d"]),
                                                 number(start["v"]), number(start["fuel"]),
                                                 number(start["energy"]), number(start["heading"]),
-                                                tyres(start)});
+                                                tyres(start), start.contains("pit_release_tick") ? start["pit_release_tick"].cast<int>() : -1});
                  }
                  py::gil_scoped_release release;
                  return std::make_unique<Dynamics>(track, std::move(env), std::move(entries));
@@ -638,7 +646,7 @@ void bind_dynamics(py::module_ &m) {
                      row["command"] = encode(o.command);
                      orders.append(row);
                  }
-                 data["version"] = 6;
+                 data["version"] = 7;
                  data["world"] = world_checkpoint(d);
                  data["tick"] = d.tick();
                  data["states"] = states;
@@ -647,7 +655,7 @@ void bind_dynamics(py::module_ &m) {
              })
         .def("restore", [](Dynamics &d, const py::dict &checkpoint) {
             int version = checkpoint["version"].cast<int>();
-            if (version < 1 || version > 6)
+            if (version < 1 || version > 7)
                 throw std::invalid_argument("unsupported dynamics checkpoint");
             std::vector<State> states;
             auto saved = checkpoint["states"].cast<py::dict>();

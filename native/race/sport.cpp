@@ -24,7 +24,7 @@ const char *name(Remedy r) {
     return names[int(r)];
 }
 bool running(const Vehicle &c) {
-    return !c.state.retired && !c.state.sport.excluded && c.state.sport.finish < 0;
+    return !c.state.sport.removed && !c.state.retired && !c.state.sport.excluded && c.state.sport.finish < 0;
 }
 double reference(const Vehicle &c, const SportingRules &rules) {
     return std::min(rules.caution_speed,
@@ -935,7 +935,7 @@ void Dynamics::restore_world(std::vector<Pavement::Strip> strips,
               (sp.outside_peer.empty() || known(sp.outside_peer)) && sp.limits >= 0 &&
               std::isfinite(sp.delta) && std::isfinite(sp.outside_at) && sp.outside_rank >= 0 &&
               sp.outside_rank <= cars_.size() && sp.finish >= -1 && sp.finish <= tick_ * dt &&
-              (!sp.removed || c.state.retired) && (!sp.excluded || c.state.retired));
+              (!sp.removed || c.state.retired || c.state.stop.phase == Phase::garage) && (!sp.excluded || c.state.retired));
         for (const auto &a : {sp.previous, sp.recent})
             valid(a.tick >= -1 && a.tick <= tick_ && std::isfinite(a.progress) &&
                   std::isfinite(a.offset) && a.speed >= 0 && a.speed <= 200);

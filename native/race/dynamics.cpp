@@ -256,14 +256,24 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
         require(in(p.length, .6, 10) && in(p.width, .5, 4) && in(p.height, .25, 4) &&
                     in(p.wheelbase, .5, p.length) && in(p.dry_mass, 25, 5000) && in(p.gears, 1, 12),
                 "invalid vehicle specification");
-        require(in(start.s, 0, road.length()) && start.s < road.length() &&
+        bool in_pit = start.pit_release_tick >= 0;
+        require(!in_pit || (!env_.race_start && start.pit_release_tick <= 86400 / dt),
+                "invalid pit release");
+        const auto origin = in_pit ? Road::pit : Road::circuit;
+        const auto &start_road = track.ribbon(origin);
+        require(in(start.s, 0, start_road.length()) && start.s < start_road.length() &&
                     in(start.d, -100, 100) && in(start.v, 0, 150) && in(start.fuel, 0, 250) &&
                     in(start.energy, 0, p.battery_kj) && in(start.heading, -3.15, 3.15),
                 "invalid starting state");
         for (const auto &tyre : start.tyres)
             validate(tyre);
         State s;
-        s.cursor = {Road::circuit, start.s, 0};
+        s.cursor = {origin, start.s, 0};
+        if (in_pit) {
+            s.stop.phase = Phase::outbound;
+            s.stop.jobs.box = true;
+            s.stop.ready = start.pit_release_tick;
+        }
         s.d = start.d;
         s.v = start.v;
         s.heading = start.heading;
@@ -277,8 +287,16 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
         s.detection_time.assign(env_.zones.size(), -10.);
         s.eligible.assign(env_.zones.size(), 0);
         bodies.push_back({p.id, s.cursor, s.d, p.length, p.width, p.height, s.heading});
-        require(road.contains_footprint(bodies.back()),
-                "full vehicle envelope extends outside grid surface");
+        if (in_pit) {
+            for (double offset : {-.5 * p.length, 0., .5 * p.length}) {
+                require(in(start.s + offset, 0, start_road.length()), "outside pit staging lane");
+                auto section = start_road.frame(start.s + offset).section;
+                require(start.d + .5 * p.width <= section.left &&
+                        start.d - .5 * p.width >= -section.right, "outside pit staging width");
+            }
+        } else
+            require(road.contains_footprint(bodies.back()),
+                    "full vehicle envelope extends outside grid surface");
         std::vector<double> ratios;
         for (int g = 0; g < p.gears; ++g)
             ratios.push_back(
@@ -293,8 +311,8 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
                          {},
                          std::move(ratios),
                          start.d,
-                         start.s,
-                         road.frame(s.cursor.s, s.d)});
+                         race_station(track, s.cursor),
+                         start_road.frame(s.cursor.s, s.d)});
         auto &car = cars_.back();
         const auto &pit = track.ribbon(Road::pit);
         car.merge_pit = pit.length();

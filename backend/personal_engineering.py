@@ -739,7 +739,7 @@ def npc_crew_cover(state, world, end):
         del reserves[org]
 
 
-def briefing(state, world, event_id):
+def briefing(state, world, event_id, *, team=None):
     from .driver_availability import participant
     from .supplier_engineering import agreement
     from .teamwork import professional_action
@@ -747,8 +747,8 @@ def briefing(state, world, event_id):
 
     event = next(e for e in world["events"] if e["id"] == event_id)
     day = state["date"]
-    org = state["setup"]["org"]
-    maker = state["setup"]["role"] == "manufacturer"
+    org = team or state["setup"]["org"]
+    maker = team is None and state["setup"]["role"] == "manufacturer"
     by_client = defaultdict(list)
     for r in duty_history(
         state, world, maker=org if maker else None, client=None if maker else org

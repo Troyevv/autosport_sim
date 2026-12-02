@@ -87,7 +87,8 @@ void start_work(Vehicle &car, std::int64_t tick, Batch &batch) {
     stop.driver_at = deadline(handover);
     stop.wheels_at = deadline(tools + wheels * pace);
     stop.repair_at = deadline(tools + (wheels + repair) * pace);
-    double seconds = std::max({handover, fuel, tools + (wheels + repair) * pace});
+    double adjustment = (jobs.wing ? 42. : 0.) + (jobs.bias ? 18. : 0.);
+    double seconds = adjustment * pace + std::max({handover, fuel, tools + (wheels + repair) * pace});
     double error =
         (1. - cfg.precision) * (.15 + .45 * stop.crew_fatigue + .25 * (1. - cfg.cohesion));
     if (service_draw(stop) < error) {
@@ -181,8 +182,21 @@ void work(Vehicle &car, std::int64_t tick, Batch &batch) {
     }
     if (tick < stop.end)
         return;
+    if (jobs.wing || jobs.bias) {
+        if (jobs.wing) s.fitted_wing = jobs.wing;
+        if (jobs.bias) s.fitted_bias = jobs.bias;
+        car.profile.mass_bin = -1;
+        car.recent_profiles.clear();
+        auto &e = report(car, "setup-fitted", tick, batch);
+        e.measures = {{"wing", jobs.wing ? jobs.wing : car.spec.wing},
+                      {"bias", jobs.bias ? jobs.bias : car.spec.bias}};
+    }
     stop.service_s = (tick - stop.started) * dt;
-    stop.phase = Phase::release;
+    stop.phase = jobs.garage ? Phase::garage : Phase::release;
+    if (jobs.garage) {
+        s.sport.removed = true; // Behind the garage line, clear of the shared working bay.
+        report(car, "garage-in", tick, batch);
+    }
     apply_condition(car);
     report(car, "pit-service-end", tick, batch).measures = {{"service_s", stop.service_s},
                                                             {"fuel_added_kg", jobs.fuel}};
@@ -286,6 +300,12 @@ void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double w
 void validate_jobs(const Vehicle &car, const ServiceRequest &req) {
     const auto &cfg = car.spec.service;
     require(std::isfinite(req.fuel) && req.fuel >= 0, "invalid fuel quantity");
+    require(!req.garage || (cfg.garage_access && req.box), "garage closed");
+    if (req.wing || req.bias) {
+        require(req.box && cfg.setup_work && !car.spec.kart, "setup work outside practice");
+        require((req.wing == 0 || (req.wing >= .88 && req.wing <= 1.14)) &&
+                (req.bias == 0 || (req.bias >= .48 && req.bias <= .68)), "invalid setup request");
+    }
     if (!req.box) {
         require(!req.repair && req.fuel == 0 && req.driver.empty() && req.tyres.empty(),
                 "service requires a pit request");
@@ -353,6 +373,7 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
     hold.brake = 1;
     hold.deploy = 0;
     hold.drs = false;
+    if (stop.phase == Phase::outbound && tick < stop.ready) return hold;
     if (s.retired) {
         hold.ignition = false;
         return hold;
@@ -399,6 +420,7 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
             return hold;
         }
     }
+    if (stop.phase == Phase::garage) return hold;
     if (stop.phase == Phase::release) {
         // Check the approaching fast lane over the time required to clear the bay.
         for (const auto &v : field) {
@@ -618,6 +640,9 @@ void pit_progress(const Track &track, Vehicle &car, Cursor from, std::int64_t ti
 void validate_service(const Vehicle &car, const State &s, std::int64_t tick) {
     auto &cfg = car.spec.service;
     const auto &stop = s.stop;
+    require((s.fitted_wing == 0 || (s.fitted_wing >= .88 && s.fitted_wing <= 1.14)) &&
+            (s.fitted_bias == 0 || (s.fitted_bias >= .48 && s.fitted_bias <= .68)),
+            "invalid fitted setup");
     auto valid_part = [](const Part &p) {
         require(p.distance >= 0 && p.distance <= 1e15 && p.wear >= 0 && p.wear <= 1 &&
                     p.damage >= 0 && p.damage <= 1 && p.temperature >= -100 &&
@@ -627,7 +652,8 @@ void validate_service(const Vehicle &car, const State &s, std::int64_t tick) {
     for (auto &part : s.parts)
         valid_part(part);
     require(s.cursor.road == Road::pit || s.cursor.road == Road::circuit, "invalid road");
-    require(stop.phase >= Phase::track && stop.phase <= Phase::stranded &&
+    require(stop.phase >= Phase::track && stop.phase <= Phase::garage &&
+                (stop.phase != Phase::garage || (s.sport.removed && stop.jobs.garage)) &&
                 (stop.phase != Phase::stranded || s.retired) &&
                 (s.cursor.road == Road::pit) == (stop.phase >= Phase::inbound),
             "inconsistent pit phase");

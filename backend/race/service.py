@@ -31,6 +31,9 @@ class PitRequest:
     repair: bool = False
     fuel: float = 0.0
     driver: str = ""
+    wing: float = 0.0
+    bias: float = 0.0
+    garage: bool = False
 
 
 @dataclass(frozen=True)
@@ -218,6 +221,8 @@ def configure(field, layout, kind, ambient, brought_parts, brought_sets):
             wheel_time=rules.wheel_time,
             tank=CLASSES[row["category"]].tank_kg,
             fuel_rate=rules.fuel_rate,
+            garage_access=kind in {"practice", "test", "qualifying"},
+            setup_work=kind in {"practice", "test"} and not row.get("parc_ferme"),
             handover=rules.handover,
             serial_fuel=rules.serial_fuel,
             allowed=rules.race_service or kind not in {"race", "sprint"},

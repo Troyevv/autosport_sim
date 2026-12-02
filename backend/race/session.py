@@ -3,7 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import date
-from math import isfinite
+from math import ceil, isfinite
 from threading import Lock
 from itertools import groupby
 from hashlib import sha256
@@ -165,6 +165,8 @@ class Session:
         weekend_id=None,
         session_id=None,
         weekend_start_s=None,
+        pit_release=False,
+        release_delays=None,
     ):
         if kind not in {"test", "practice", "qualifying", "sprint", "race"}:
             raise ValueError("Unknown session kind")
@@ -176,7 +178,20 @@ class Session:
             tuple(row["spec"][k] for k in ("length", "width", "height"))
             for row in field
         ]
-        grid = layout.grid(len(field), envelopes)
+        if pit_release:
+            road = layout.track.ribbon(Road.pit)
+            spacing = max(length for length, _, _ in envelopes) + 1.8
+            pole = road.length - 2 * spacing
+            if pole - len(field) * spacing <= 0:
+                raise ValueError("Field exceeds pit exit staging capacity")
+            grid = [(pole - i * spacing, 0.0) for i in range(len(field))]
+            for i, row in enumerate(field):
+                release = (release_delays or {}).get(row["entry"], 0)
+                row["start"].update(
+                    v=0.0, pit_release_tick=150 * i + ceil(50 * release)
+                )
+        else:
+            grid = layout.grid(len(field), envelopes)
         for row, (s, d) in zip(field, grid, strict=True):
             saved = (tyre_sets or {}).get(row["tyre_set"])
             if saved is not None:
@@ -247,6 +262,8 @@ class Session:
             session_id=session_id,
             weekend_start_s=weekend_start_s,
             formation=formation,
+            pit_release=pit_release,
+            release_delays=release_delays,
             weather=weather,
             sporting_rules=rules,
         )
@@ -292,8 +309,18 @@ class Session:
             or not event["start"] <= state["date"] <= event["end"]
         ):
             raise ValueError("No circuit session on the career date for this event")
+        preparation = state.get("race_preparation", {}).get(event_id, {})
         field = []
         for entry in entries:
+            opt = dict((options or {}).get(entry, {}))
+            prepared = preparation.get("entries", {}).get(entry)
+            if prepared:
+                locked = preparation.get("locked", {}).get(entry)
+                if locked and any(
+                    locked["setup"].get(k) != v for k, v in opt.get("setup", {}).items()
+                ):
+                    raise ValueError("Parc ferme restricts setup changes")
+                opt["setup"] = prepared["setup"] | opt.get("setup", {})
             if world["entries"][entry]["championship"] != event["series"]:
                 raise ValueError("Entry is outside event series")
             field.append(
@@ -301,9 +328,16 @@ class Session:
                     state,
                     entry,
                     wet=conditions.get("water_mm", 0) > 0,
-                    **(options or {}).get(entry, {}),
+                    **{k: v for k, v in opt.items() if k != "allowed_spares"},
                 )
             )
+            if "allowed_spares" in opt:
+                field[-1]["spares"] = {
+                    k: v
+                    for k, v in field[-1]["spares"].items()
+                    if k in opt["allowed_spares"]
+                }
+            field[-1]["parc_ferme"] = entry in preparation.get("locked", {})
         if event["series"] == "wec" and conditions.get("kind") == "race":
             conditions.setdefault(
                 "duration_s", int(event["format"].removesuffix("h")) * 3600
@@ -423,7 +457,7 @@ class Session:
         with self._lock:
             return dict(
                 version=1,
-                physics_revision=7,
+                physics_revision=8,
                 config=deepcopy(self._config),
                 native=self._native.checkpoint(),
             )
@@ -438,6 +472,7 @@ class Session:
             5,
             6,
             7,
+            8,
         }:
             raise ValueError("Unsupported race physics checkpoint")
         if (
@@ -674,7 +709,7 @@ class Session:
                 }
                 if case_event:
                     kind = "penalty"
-                if slot:
+                if slot or code == "setup-fitted":
                     kind = "technical-event"
                 elif code == "driver-change":
                     kind = "stint"
@@ -783,7 +818,7 @@ class Session:
                 data=dict(data, context=context),
             )
 
-    def channel_blocks(self, batch, contexts, *, period_ticks):
+    def channel_blocks(self, batch, contexts, *, period_ticks, time_unit_us=TICK_US):
         """Emit #35 blocks with frozen component ownership and dated supply rights."""
         if period_ticks < 1 or period_ticks != batch["period_ticks"]:
             raise ValueError("Positive recording period required")
@@ -800,11 +835,11 @@ class Session:
             for (driver_idx, set_idx), group in groupby(rows, identities):
                 ctx = self._driver_context(vehicle, context, driver_idx)
                 yield from self._blocks(
-                    vehicle, ctx, list(group), set_idx, period_ticks
+                    vehicle, ctx, list(group), set_idx, period_ticks, time_unit_us
                 )
 
     @staticmethod
-    def _blocks(vehicle, context, rows, set_idx, period_ticks):
+    def _blocks(vehicle, context, rows, set_idx, period_ticks, time_unit_us):
         for index, col in enumerate(CHANNELS[1:], 1):
             slot, name, unit = channel_identity(col)
             if slot == "transmission" and vehicle["spec"]["kart"]:
@@ -836,8 +871,8 @@ class Session:
                     context=ctx,
                     channel=name,
                     unit=unit,
-                    first_us=int(chunk[0][0]) * TICK_US,
-                    period_us=period_ticks * TICK_US,
+                    first_us=int(chunk[0][0]) * time_unit_us,
+                    period_us=period_ticks * time_unit_us,
                     values=[row[index] for row in chunk],
                 )
 
