@@ -322,6 +322,7 @@ def open_session(state, world, weekend):
         if (
             pair
             and stage.get("variant") == "b"
+            and row["brief"]["mechanic"]
             and components.mounting(state, eid).get(pair["axis"]) == pair["a"]
         ):
             # Use the dated installation authority, allocation and stock rules of the team.
@@ -551,11 +552,14 @@ def consume(weekend, session, batch, tick):
     active = weekend["active"]
     stage = weekend["schedule"][weekend["stage"]]
     runs = active["runs"]
+    gaps = timing.headways(
+        batch["rows"], load_layout(weekend["layout"]).info["length_m"]
+    )
     for eid, rows in batch["rows"].items():
         # At most the last lap is required. Retired and parked entries stop sampling.
         if runs[eid]["mode"] != "done":
             samples = runs[eid]["samples"]
-            samples.extend(timing.capture(rows))
+            samples.extend(timing.capture(rows, eid, runs[eid], gaps))
             del samples[:-900]
     orders = []
     for e in batch["events"]:
@@ -663,7 +667,13 @@ def close_session(state, world, weekend, session, ctx, facts):
     )
     for eid, run in active["runs"].items():
         row = weekend["entries"][eid]
-        row["tank_kg"] = cp["native"]["states"][eid]["fuel"]
+        last = cp["native"]["states"][eid]
+        row["tank_kg"] = last["fuel"]
+        row["handover"] = dict(
+            at_s=cp["config"]["weekend_start_s"] + cp["native"]["tick"] / 50,
+            energy=last["energy"],
+            coolant=last["coolant"],
+        )
         clean = [r for r in run["laps"] if r["clean"]]
         report = dict(
             session=active["id"],
@@ -874,7 +884,11 @@ def close_session(state, world, weekend, session, ctx, facts):
                     ),
                 )
             )
-    weekend["history"].append(dict(stage=dict(stage), order=order))
+    wet = any(lap["wet"] for run in active["runs"].values() for lap in run["laps"])
+    review = qualifying.admission_review(stage, order, wet)
+    weekend["history"].append(
+        dict(stage=dict(stage), order=order, admission_review=review)
+    )
     weekend["grids"] = qualifying.grids(weekend["series"], weekend["history"])
     weekend.update(
         previous=cp,
@@ -964,6 +978,11 @@ def view(state, event):
         stage=weekend["stage"],
         schedule=weekend["schedule"],
         grids=weekend["grids"],
+        admission_reviews={
+            heat["stage"]["name"]: heat["admission_review"]
+            for heat in weekend["history"]
+            if heat.get("admission_review")
+        },
         tick=(weekend["active"] or {}).get("tick"),
         entries={
             eid: row for eid, row in weekend["entries"].items() if row["org"] == own

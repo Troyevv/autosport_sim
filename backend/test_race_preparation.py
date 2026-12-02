@@ -373,3 +373,74 @@ def test_career_receipt_archive_and_own_team_projection(career):
             end_us=6000000,
         )
         assert len(channels["blocks"][0]["values"]) == 5
+
+
+def test_engineering_sensors_and_crew_compromise():
+    from .race import practice_timing as timing
+    from .race.practice_engineering import hypothesis
+    from .race.session import CHANNELS, INDEX
+
+    row = [0.0] * len(CHANNELS)
+    row[INDEX["speed_m_s"]] = 45
+    poisoned = row.copy()
+    for key in ("wake", "downforce_n", "fl_mu"):
+        poisoned[INDEX[key]] = 789
+
+    def projected(raw):
+        field = {"car": [raw]}
+        gaps = timing.headways(field, 3500)
+        return list(timing.capture(field["car"], "car", {}, gaps))
+
+    assert projected(row) == projected(poisoned)
+    brief = dict(
+        engineer="e", mechanic="m", competence=100, crew={"a": {"preference": 70}}
+    )
+    report = dict(
+        feedback=dict(driver="a", preference=70, quality=100, balance=0.1),
+        straight_fraction=0.2,
+        session="FP",
+        lap=2,
+    )
+    setup, plan = dict(wing=1, bias=0.57), {"priority": "adaptation"}
+    assert hypothesis(brief, setup, report, plan)["wing"] > 1
+    brief["crew"]["b"] = {"preference": 10}
+    assert hypothesis(brief, setup, report, plan)["wing"] < 1
+
+
+def test_sporting_no_time_reverse_and_first_round_review():
+    first = qualifying.stage("Q1", 18, grid="Q", advance=1) | {"series": "f1"}
+    rows = qualifying.classify(
+        {"a": [[100, 1]], "b": [[107, 3]], "c": [[108, 2]], "d": []}
+    )
+    review = qualifying.admission_review(first, rows, False)
+    assert review == {"c": "107-percent", "d": "no-time"}
+    assert qualifying.admission_review(first, rows, True) == {"d": "no-time"}
+    assert qualifying.grids(
+        "f1", [dict(stage=first, order=rows, admission_review=review)]
+    )["Q"] == ["a", "b"]
+    assert qualifying.grids("f2", [dict(stage=first | {"grid": "Q1"}, order=rows)])[
+        "sprint"
+    ] == ["c", "b", "a", "d"]
+
+
+def test_car_returns_after_missing_a_heat(career):
+    from math import exp
+
+    _, state, world, event = career
+    eid, other = "f1-4", "f1-1"
+    w = preparation.prepare(state, world, event, "auto", entries=[eid, other])
+    w["entries"][eid]["handover"] = dict(at_s=36000, energy=10.0, coolant=90.0)
+    previous = Session.for_event(
+        state, MONZA, [other], kind="qualifying", weekend_start_s=37000
+    )
+    resumed = Session.for_event(
+        state,
+        MONZA,
+        [eid],
+        kind="qualifying",
+        weekend_start_s=38000,
+        previous_session=previous,
+    )
+    start = resumed._config["field"][0]["start"]
+    assert start["energy"] == 10.0
+    assert start["coolant"] == pytest.approx(22 + 68 * exp(-2000 / 1200))

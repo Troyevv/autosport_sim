@@ -421,19 +421,31 @@ class Session:
                 ambient = conditions.get("ambient", 22.0)
                 for car in field:
                     last = previous["native"]["states"].get(car["entry"])
+                    handover = (
+                        preparation.get("entries", {})
+                        .get(car["entry"], {})
+                        .get("handover")
+                    )
+                    if handover and not last:
+                        last = handover
+                    parked = (
+                        conditions["weekend_start_s"] - handover["at_s"]
+                        if handover
+                        else elapsed
+                    )
                     if last:
                         car["start"]["energy"] = min(
                             last["energy"], car["spec"]["battery_kj"]
                         )
                         car["start"]["coolant"] = ambient + (
                             last["coolant"] - ambient
-                        ) * exp(-elapsed / 1200)
+                        ) * exp(-parked / 1200)
                     for tyre_set in car["prior_sets"].values():
                         for wheel in tyre_set["tyres"]:
                             for channel, tau in (("surface", 240), ("core", 900)):
                                 wheel[channel] = ambient + (
                                     wheel[channel] - ambient
-                                ) * exp(-elapsed / tau)
+                                ) * exp(-parked / tau)
         session = cls(event_layout(event), field, **conditions)
         if previous_session is not None:
             with previous_session._lock:

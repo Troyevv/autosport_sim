@@ -150,6 +150,24 @@ def classify(results):
     )
 
 
+def admission_review(stage, order, wet):
+    """F1 first-round non-qualifiers require a separate stewards' decision."""
+    if stage.get("series") != "f1" or stage["name"] not in {"Q1", "SQ1"}:
+        return {}
+    best = next((row["times"][0][0] for row in order if row["times"]), None)
+    pending = {}
+    for place, row in enumerate(order, 1):
+        if not row["times"]:
+            pending[row["entry"]] = "no-time"
+        elif (
+            not wet
+            and place > stage["advance"]
+            and row["times"][0][0] * 100 > best * 107
+        ):
+            pending[row["entry"]] = "107-percent"
+    return pending
+
+
 def grids(series, history):
     grids = {}
     for heat in history:
@@ -157,7 +175,11 @@ def grids(series, history):
         if stage["kind"] != "qualifying":
             continue
         grid = stage["grid"]
-        order = heat["order"]
+        order = [
+            r
+            for r in heat["order"]
+            if r["entry"] not in heat.get("admission_review", {})
+        ]
         previous = grids.get(grid, [])
         if stage["group"] == 1:
             groups = sorted(
@@ -166,14 +188,25 @@ def grids(series, history):
                     (r["times"][0][0] for r in g if r["times"]), float("inf")
                 ),
             )
-            grids[grid] = [r for pair in zip_longest(*groups) for r in pair if r]
+            combined = [r for pair in zip_longest(*groups) for r in pair if r]
+            grids[grid] = sorted(combined, key=lambda r: not r["times"])
         else:
             advanced = {r["entry"] for r in order}
+            prior = {r["entry"]: i for i, r in enumerate(previous)}
+            order = sorted(
+                order,
+                key=lambda r: (
+                    not r["times"],
+                    prior.get(r["entry"], len(prior)) if not r["times"] else 0,
+                ),
+            )
             grids[grid] = order + [r for r in previous if r["entry"] not in advanced]
     result = {k: [r["entry"] for r in rows] for k, rows in grids.items()}
     if series in {"f2", "f3", "f4-gb"} and "Q1" in result:
         grid = result["Q1"]
-        reverse = 10 if series == "f2" else 12
+        reverse = min(
+            10 if series == "f2" else 12, sum(bool(r["times"]) for r in grids["Q1"])
+        )
         result["sprint" if series != "f4-gb" else "R2"] = (
             grid[:reverse][::-1] + grid[reverse:]
         )
