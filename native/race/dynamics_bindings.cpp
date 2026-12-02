@@ -6,6 +6,7 @@
 
 namespace py = pybind11;
 using namespace race;
+using namespace pybind11::literals;
 namespace {
 double number(py::handle obj) {
     auto n = obj.cast<double>();
@@ -203,8 +204,25 @@ Spec specification(const py::dict &data) {
         throw std::invalid_argument("invalid component limits");
     return x;
 }
+ServiceRequest jobs(const py::dict &data) {
+    ServiceRequest x{};
+    READ(box);
+    READ(repair);
+    READ(driver);
+    READ(tyres);
+    READ(fuel);
+    return x;
+}
+py::dict encode(const ServiceRequest &x) {
+    return py::dict("box"_a = x.box, "repair"_a = x.repair, "driver"_a = x.driver,
+                    "tyres"_a = x.tyres, "fuel"_a = x.fuel);
+}
 Control command(const py::dict &data) {
     Control x;
+    if (data.contains("service"))
+        x.service = jobs(data["service"].cast<py::dict>());
+    if (data.contains("load_limit"))
+        READ(load_limit);
     if (data.contains("flag"))
         READ(flag);
     if (data.contains("clutch"))
@@ -213,7 +231,8 @@ Control command(const py::dict &data) {
         READ(push);
     if (data.contains("reverse"))
         READ(reverse);
-    if (data.contains("ignition")) READ(ignition);
+    if (data.contains("ignition"))
+        READ(ignition);
     READ(automatic);
     READ(gear);
     READ(throttle);
@@ -228,6 +247,8 @@ Control command(const py::dict &data) {
 py::dict encode(const Control &x) {
     py::dict data;
     WRITE(flag);
+    WRITE(load_limit);
+    data["service"] = encode(x.service);
     WRITE(clutch);
     WRITE(push);
     WRITE(ignition);
@@ -274,6 +295,89 @@ std::array<Tyre, 4> tyres(const py::dict &data) {
     auto items = data["tyres"].cast<std::array<py::dict, 4>>();
     return {tyre(items[0]), tyre(items[1]), tyre(items[2]), tyre(items[3])};
 }
+Part part(const py::dict &data) {
+    Part x;
+    READ(distance);
+    READ(temperature);
+    READ(wear);
+    READ(damage);
+    READ(hazard_left);
+    READ(failed);
+    READ(diagnosed);
+    return x;
+}
+py::dict encode(const Part &x) {
+    py::dict data;
+    WRITE(distance);
+    WRITE(temperature);
+    WRITE(wear);
+    WRITE(damage);
+    WRITE(hazard_left);
+    WRITE(failed);
+    WRITE(diagnosed);
+    return data;
+}
+ServiceConfig service(const py::dict &row) {
+    auto data = row["service"].cast<py::dict>();
+    ServiceConfig x;
+    READ(team);
+    READ(bay);
+    READ(offset);
+    READ(limit);
+    READ(tank);
+    READ(fuel_rate);
+    READ(wheel_time);
+    READ(handover);
+    READ(skill);
+    READ(precision);
+    READ(cohesion);
+    READ(fatigue);
+    READ(allowed);
+    READ(serial_fuel);
+    auto fitted = data["fitted"].cast<py::dict>();
+    for (int i = 0; i < slot_count; ++i) {
+        if (!fitted.contains(slots[i]))
+            continue;
+        auto f = fitted[slots[i]].cast<py::dict>();
+        x.fitted[i] = {f["serial"].cast<std::string>(), number(f["life"]),
+                       part(f["initial"].cast<py::dict>()), f["defect"].cast<int>()};
+    }
+    for (auto item : data["drivers"])
+        x.drivers.push_back(driver(item.cast<py::dict>(), row["category"].cast<std::string>()));
+    for (auto item : data["sets"]) {
+        auto set = item.cast<py::dict>();
+        x.sets.push_back({set["serial"].cast<std::string>(), number(set["grip"]),
+                          number(set["wear"]), number(set["drain"]), number(set["shift"]),
+                          number(set["tread"]), part(set["initial"].cast<py::dict>()), tyres(set),
+                          set["defect"].cast<int>()});
+    }
+    return x;
+}
+template <class S, class V> void stop_fields(S &s, V visit) {
+    visit("fuel_from", s.fuel_from);
+    visit("fuel_until", s.fuel_until);
+    visit("fuel_added", s.fuel_added);
+    visit("wheels_at", s.wheels_at);
+    visit("repair_at", s.repair_at);
+    visit("driver_at", s.driver_at);
+    visit("ready", s.ready);
+    visit("entered", s.entered);
+    visit("started", s.started);
+    visit("end", s.end);
+    visit("reference_s", s.reference_s);
+    visit("entry_time", s.entry_time);
+    visit("clean_entry", s.clean_entry);
+    visit("clean_transit", s.clean_transit);
+    visit("measured_reference", s.measured_reference);
+    visit("service_s", s.service_s);
+    visit("queue_s", s.queue_s);
+    visit("crew_fatigue", s.crew_fatigue);
+    visit("waiting", s.waiting);
+    visit("unsafe", s.unsafe);
+    visit("mounted", s.mounted);
+    visit("driver", s.driver);
+    visit("rng", s.rng);
+}
 std::vector<Order> queue(const py::list &items) {
     std::vector<Order> out;
     for (auto item : items) {
@@ -285,6 +389,32 @@ std::vector<Order> queue(const py::list &items) {
 }
 py::dict encode(const State &x) {
     py::dict data;
+    py::dict parts, stop, removed;
+    for (int i = 0; i < slot_count; ++i)
+        parts[slots[i]] = encode(x.parts[i]);
+    stop_fields(x.stop, [&](auto name, const auto &v) { stop[name] = v; });
+    stop["jobs"] = encode(x.stop.jobs);
+    stop["phase"] = int(x.stop.phase);
+    for (const auto &[idx, set] : x.removed) {
+        py::list wheels;
+        for (auto &t : set)
+            wheels.append(encode(t));
+        removed[py::str(std::to_string(idx))] =
+            py::dict("tyres"_a = wheels, "part"_a = encode(x.removed_parts.at(idx)));
+    }
+    py::dict resting;
+    for (const auto &[idx, m] : x.resting) {
+        py::dict prior;
+        mind_fields(m, [&](auto name, const auto &v) { prior[name] = v; });
+        resting[py::str(std::to_string(idx))] = prior;
+    }
+    data["resting"] = resting;
+    data["parts"] = parts;
+    data["stop"] = stop;
+    data["removed"] = removed;
+    data["road"] = int(x.cursor.road);
+    WRITE(retired);
+    WRITE(technical_sequence);
     WRITE(d);
     WRITE(v);
     WRITE(lateral_v);
@@ -320,8 +450,9 @@ py::dict encode(const State &x) {
     data["tyres"] = wheels;
     return data;
 }
-State decode(const py::dict &data, const Mind &initial, bool legacy) {
-    State x;
+State decode(const py::dict &data, const Vehicle &car, int version) {
+    bool legacy = version == 1;
+    State x = car.state;
     READ(d);
     READ(v);
     READ(lateral_v);
@@ -346,7 +477,7 @@ State decode(const py::dict &data, const Mind &initial, bool legacy) {
     READ(split_times);
     READ(eligible);
     READ(contact_peers);
-    x.mind = initial;
+    x.mind = car.state.mind;
     if (!legacy) {
         auto mind = data["driver_state"].cast<py::dict>();
         mind_fields(x.mind, [&](auto name, auto &value) {
@@ -359,8 +490,58 @@ State decode(const py::dict &data, const Mind &initial, bool legacy) {
     if (legacy && x.distance > 0)
         x.mind.started = true;
     x.cursor = {Road::circuit, data["s"].cast<double>(), data["lap"].cast<std::int64_t>()};
+    if (version >= 3) {
+        auto parts = data["parts"].cast<py::dict>();
+        for (int i = 0; i < slot_count; ++i)
+            x.parts[i] = part(parts[slots[i]].cast<py::dict>());
+        auto stop = data["stop"].cast<py::dict>();
+        x.stop.phase = static_cast<Phase>(stop["phase"].cast<int>());
+        stop_fields(x.stop, [&](auto name, auto &v) {
+            v = stop[name].template cast<std::decay_t<decltype(v)>>();
+        });
+        x.stop.jobs = jobs(stop["jobs"].cast<py::dict>());
+        x.cursor.road = static_cast<Road>(data["road"].cast<int>());
+        READ(retired);
+        READ(technical_sequence);
+        for (auto item : data["resting"].cast<py::dict>()) {
+            int idx = std::stoi(item.first.cast<std::string>());
+            if (idx < 0 || size_t(idx) >= car.spec.service.drivers.size() || idx == x.stop.driver)
+                throw std::invalid_argument("invalid reserve driver");
+            auto prior = item.second.cast<py::dict>();
+            mind_fields(x.resting[idx], [&](auto name, auto &v) {
+                v = prior[name].template cast<std::decay_t<decltype(v)>>();
+                if constexpr (std::is_floating_point_v<std::decay_t<decltype(v)>>)
+                    if (!std::isfinite(v))
+                        throw std::invalid_argument("invalid reserve driver memory");
+            });
+        }
+        for (auto item : data["removed"].cast<py::dict>()) {
+            int idx = std::stoi(item.first.cast<std::string>());
+            auto set = item.second.cast<py::dict>();
+            x.removed.emplace(idx, tyres(set));
+            x.removed_parts.emplace(idx, part(set["part"].cast<py::dict>()));
+        }
+    } else {
+        for (int i = 0; i < slot_count; ++i)
+            if (car.spec.service.fitted[i].life > 0) {
+                x.parts[i].distance += x.distance;
+                x.parts[i].wear =
+                    std::min(1., x.parts[i].wear + x.distance / car.spec.service.fitted[i].life);
+            }
+    }
     x.command = command(data["command"].cast<py::dict>());
     x.tyres = tyres(data);
+    if (version < 3) {
+        auto &rubber = x.parts[tyre_set];
+        rubber.temperature = rubber.wear = 0.;
+        for (const auto &wheel : x.tyres) {
+            rubber.temperature += .25 * wheel.core;
+            rubber.wear = std::max(rubber.wear, wheel.wear);
+        }
+    }
+    if (version == 3)
+        for (int i = 0; i < slot_count; ++i)
+            reserve_next_failure(x, static_cast<Slot>(i));
     return x;
 }
 #undef READ
@@ -382,6 +563,11 @@ void bind_dynamics(py::module_ &m) {
                      conditions.contains("race_start") && conditions["race_start"].cast<bool>();
                  env.formation =
                      conditions.contains("formation") && conditions["formation"].cast<bool>();
+                 if (conditions.contains("pit_apron"))
+                     env.pit_apron = conditions["pit_apron"].cast<std::array<double, 2>>();
+                 if (conditions.contains("barrier_zones"))
+                     env.barrier_zones =
+                         conditions["barrier_zones"].cast<std::vector<std::array<double, 2>>>();
                  std::vector<std::pair<Spec, Start>> entries;
                  for (auto item : field) {
                      auto row = item.cast<py::dict>(), start = row["start"].cast<py::dict>();
@@ -389,6 +575,8 @@ void bind_dynamics(py::module_ &m) {
                      if (row.contains("driver"))
                          spec.driver = driver(row["driver"].cast<py::dict>(),
                                               row["category"].cast<std::string>());
+                     if (row.contains("service"))
+                         spec.service = service(row);
                      entries.emplace_back(std::move(spec),
                                           Start{number(start["s"]), number(start["d"]),
                                                 number(start["v"]), number(start["fuel"]),
@@ -417,6 +605,12 @@ void bind_dynamics(py::module_ &m) {
                      event["elapsed_s"] = e.elapsed;
                      event["lap"] = e.lap;
                      event["split_times_s"] = e.split_times;
+                     event["sequence"] = e.sequence;
+                     event["slot"] = e.slot;
+                     event["cause"] = e.cause;
+                     event["measurements"] = e.measures;
+                     event["driver_index"] = e.driver;
+                     event["set_index"] = e.mounted;
                      if (e.position)
                          event["position"] = e.position;
                      events.append(event);
@@ -439,7 +633,7 @@ void bind_dynamics(py::module_ &m) {
                      row["command"] = encode(o.command);
                      orders.append(row);
                  }
-                 data["version"] = 2;
+                 data["version"] = 4;
                  data["tick"] = d.tick();
                  data["states"] = states;
                  data["queue"] = orders;
@@ -447,16 +641,23 @@ void bind_dynamics(py::module_ &m) {
              })
         .def("restore", [](Dynamics &d, const py::dict &checkpoint) {
             int version = checkpoint["version"].cast<int>();
-            if (version != 1 && version != 2)
+            if (version < 1 || version > 4)
                 throw std::invalid_argument("unsupported dynamics checkpoint");
             std::vector<State> states;
             auto saved = checkpoint["states"].cast<py::dict>();
+            auto tick = checkpoint["tick"].cast<std::int64_t>();
             if (saved.size() != d.cars().size())
                 throw std::invalid_argument("checkpoint field mismatch");
             for (const auto &c : d.cars())
-                states.push_back(
-                    decode(saved[py::str(c.spec.id)].cast<py::dict>(), c.state.mind, version == 1));
-            d.restore(checkpoint["tick"].cast<std::int64_t>(), std::move(states),
-                      queue(checkpoint["queue"].cast<py::list>()));
+                states.push_back(decode(saved[py::str(c.spec.id)].cast<py::dict>(), c, version));
+            if (version == 3)
+                for (auto &s : states)
+                    if (s.retired)
+                        cancel_retired_stop(s, tick);
+                    else if (s.stop.phase == Phase::working && tick > s.stop.started)
+                        s.stop.crew_fatigue = std::min(
+                            1., s.stop.crew_fatigue +
+                                    (double(tick) - double(s.stop.started) - 1.) * dt / 600.);
+            d.restore(tick, std::move(states), queue(checkpoint["queue"].cast<py::list>()));
         });
 }

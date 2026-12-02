@@ -10,17 +10,18 @@ from time import perf_counter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.catalog import SEASON_LINEUP  # noqa: E402
-from backend.race.session import Session  # noqa: E402
+from backend.race.session import Command, PitRequest, Session  # noqa: E402
 from backend.race.vehicles import opening_vehicle  # noqa: E402
 
 LAYOUTS = {
     "wec": "circuit-de-la-sarthe:24h",
     "f1": "spa-francorchamps:gp",
+    "dtm": "hockenheimring-baden-wurttemberg:gp",
     "kart-ok": "rdby-karting-ring:international",
 }
 
 
-def run(series, seconds, period, count):
+def run(series, seconds, period, count, pit_cycle=False):
     field = [
         opening_vehicle(e["id"], fuel=None, temp=75)
         for e in SEASON_LINEUP["entries"].values()
@@ -31,7 +32,23 @@ def run(series, seconds, period, count):
             raise ValueError("Requested field exceeds available entries")
         field = field[:count]
     sim = Session(LAYOUTS[series], field)
-    samples = contacts = laps = 0
+    if pit_cycle:
+        assigned = set()
+        orders = []
+        for row in sorted(field, key=lambda v: v["entry"]):
+            spare = next((key for key in row["spares"] if key not in assigned), "")
+            if spare:
+                assigned.add(spare)
+            replacement = row["crew"][-1]["id"] if series == "wec" else ""
+            req = PitRequest(
+                tyres=spare,
+                repair=True,
+                driver=replacement,
+                fuel=8 if series == "wec" else 0,
+            )
+            orders.append((1, row["entry"], Command(service=req)))
+        sim.schedule(orders)
+    samples = contacts = laps = visits = queued = 0
     # Discard each block after reading it, as a recorder does after archiving.
     ticks = seconds * 50
     elapsed = 0
@@ -41,6 +58,8 @@ def run(series, seconds, period, count):
         samples += sum(map(len, batch["rows"].values()))
         contacts += sum(e["kind"] == "contact" for e in batch["events"])
         laps += sum(e["kind"] == "lap" for e in batch["events"])
+        visits += sum(e["kind"] == "pit-exit" for e in batch["events"])
+        queued += sum(e["kind"] == "pit-queue" for e in batch["events"])
         elapsed += n
     saved = sim.checkpoint()
     replay = Session.resume(json.loads(json.dumps(saved)))
@@ -53,6 +72,9 @@ def run(series, seconds, period, count):
         cars=len(field),
         laps=laps,
         contact_events=contacts,
+        completed_stops=visits,
+        queued_entries=queued,
+        retired=sum(s["retired"] for s in saved["native"]["states"].values()),
         samples=samples,
         moving=sum(s["v"] > 1 for s in saved["native"]["states"].values()),
         min_distance_m=min(s["distance"] for s in saved["native"]["states"].values()),
@@ -63,6 +85,9 @@ def run(series, seconds, period, count):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--series", choices=LAYOUTS, default="wec")
+    cli.add_argument(
+        "--pit-cycle", action="store_true", help="Schedule one service visit per entry"
+    )
     cli.add_argument("--seconds", type=int, default=900)
     cli.add_argument("--sessions", type=int, default=1)
     cli.add_argument("--sample-every", type=int, default=10)
@@ -79,7 +104,14 @@ if __name__ == "__main__":
     start = perf_counter()
     with ThreadPoolExecutor(max_workers=args.sessions) as pool:
         futures = [
-            pool.submit(run, args.series, args.seconds, args.sample_every, args.cars)
+            pool.submit(
+                run,
+                args.series,
+                args.seconds,
+                args.sample_every,
+                args.cars,
+                args.pit_cycle,
+            )
             for _ in range(args.sessions)
         ]
         results = [job.result() for job in futures]

@@ -79,6 +79,17 @@ SESSION_FIELDS = {
 }
 
 
+def _legacy_race_identity(older, canonical):
+    """Match the two published component identity layouts for the same serial."""
+    return (
+        older["manufacturer"] == canonical["manufacturer"]
+        and older["product"] == canonical["product"] == canonical["component"]
+        and older["component"] == canonical["specification"]
+        and older["specification"] == canonical["version"]
+        and older["version"].isdigit()
+    )
+
+
 def bind_context(db, cid, origin, ctx):
     if ctx.component and ctx.component.instance:
         part = ctx.component
@@ -91,7 +102,17 @@ def bind_context(db, cid, origin, ctx):
         if known is None:
             db.execute("INSERT INTO stat_instance VALUES(?,?,?,?)", (*key, identity))
         elif known[0] != identity:
-            raise RuleError("Экземпляр уже связан с другой спецификацией.", 409)
+            # Race revisions 1–3 used (family, drawing ID, numeric revision)
+            # where the career producers use (slot, family, drawing ID).
+            old = json.loads(known[0])
+            current = part.model_dump(exclude={"instance"})
+            if _legacy_race_identity(old, current):
+                db.execute(
+                    "UPDATE stat_instance SET identity=? WHERE career=? AND origin=? AND instance=?",
+                    (identity, *key),
+                )
+            elif not _legacy_race_identity(current, old):
+                raise RuleError("Экземпляр уже связан с другой спецификацией.", 409)
     if not isinstance(ctx, Session):
         return
 

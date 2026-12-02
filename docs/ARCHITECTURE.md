@@ -132,7 +132,7 @@ SQLite — источник сохранённой карьеры. Схема и
 - [#16 — Реальные трассы и пространственное ядро](https://github.com/Troyevv/autosport_sim/issues/16)
 - [#17 — Физика автомобиля, шин и аэродинамики](https://github.com/Troyevv/autosport_sim/issues/17)
 - [#18 — Интеллект пилотов, старты и борьба](https://github.com/Troyevv/autosport_sim/issues/18)
-- [#19 — Повреждения, надёжность и пит-стопы](https://github.com/Troyevv/autosport_sim/issues/19)
+- [#19 — Повреждения, надёжность и пит-стопы](https://github.com/Troyevv/autosport_sim/issues/19) · [Модель, регламенты и проверка](issue-19/README.md)
 - [#20 — Погода, покрытие, дирекция и стюарды](https://github.com/Troyevv/autosport_sim/issues/20)
 - [#21 — Практики, автономная настройка и квалификация](https://github.com/Troyevv/autosport_sim/issues/21)
 - [#22 — Стратегический интеллект, радио и слаженность](https://github.com/Troyevv/autosport_sim/issues/22)

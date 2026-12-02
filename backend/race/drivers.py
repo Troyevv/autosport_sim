@@ -41,7 +41,7 @@ def profile(person, skills, discipline):
     )
 
 
-def career_driver(state, world, entry, requested, wet):
+def career_crew(state, world, entry, requested, wet):
     day = state["date"]
     crew = [
         pid
@@ -51,7 +51,19 @@ def career_driver(state, world, entry, requested, wet):
     ]
     if not crew or (requested is not None and requested not in crew):
         raise ValueError("No eligible driver for this entry on the session date")
-    person = state["people"][requested or crew[0]]
+    first = requested or crew[0]
+    crew = [first, *(pid for pid in crew if pid != first)]
     discipline = world["championships"][entry["championship"]]["discipline"]
-    skills = evaluate(person, world, day, discipline=discipline, wet=wet)["values"]
-    return profile(person, skills, discipline)
+    return [
+        profile(
+            person,
+            evaluate(person, world, day, discipline=discipline, wet=wet)["values"],
+            discipline,
+        )
+        for pid in crew
+        for person in [state["people"][pid]]
+    ]
+
+
+def career_driver(state, world, entry, requested, wet):
+    return career_crew(state, world, entry, requested, wet)[0]

@@ -73,6 +73,47 @@ int main() {
             if (!std::isfinite(x))
                 throw std::runtime_error("non-finite telemetry");
 
+    // Exercise the real lane, timers, serial exchange and partial-fuel restore under ASan/UBSan.
+    auto service_car = p;
+    service_car.kart = false;
+    auto &cfg = service_car.service;
+    cfg.team = "workshop";
+    cfg.bay = track.ribbon(Road::pit).length() * .55;
+    cfg.offset = 1.5;
+    cfg.allowed = cfg.serial_fuel = true;
+    cfg.limit = 8.;
+    cfg.fuel_rate = .5;
+    cfg.wheel_time = 4.;
+    cfg.tank = 10.;
+    cfg.skill = cfg.precision = cfg.cohesion = .8;
+    cfg.fitted[engine] = {"E", 500000, {}};
+    cfg.fitted[tyre_set] = {"T1", 90000, {}};
+    cfg.fitted[wing] = {"W", 900000, {}};
+    cfg.fitted[wing].initial.damage = .5;
+    cfg.sets = {{"T1", 1, 1, 1, 0, 3.5, {}, start.tyres},
+                {"T2", 1, 1, 6, -5, 4.5, {}, start.tyres}};
+    auto inbound = start;
+    inbound.s = track.entry() - 24;
+    Conditions weather{22, 30, 0, false, false, {}};
+    Dynamics service(track, weather, {{service_car, inbound}});
+    Control box;
+    box.service = {true, true, "T2", "", 2.};
+    service.enqueue({{0, service_car.id, box}});
+    for (int tick = 0; tick < 6000 && service.cars().front().state.stop.fuel_added == 0.; ++tick)
+        service.advance(1, 0);
+    const auto middle = service.cars().front().state;
+    if (middle.stop.phase != Phase::working || middle.stop.fuel_added <= 0 ||
+        middle.stop.fuel_added >= 2)
+        throw std::runtime_error("fuel must flow at the stand");
+    Dynamics continued(track, weather, {{service_car, inbound}});
+    continued.restore(service.tick(), {middle}, service.orders());
+    if (service.advance(3000, 10).rows != continued.advance(3000, 10).rows)
+        throw std::runtime_error("service replay diverged");
+    auto &finished = service.cars().front().state;
+    if (finished.stop.phase != Phase::track || finished.stop.mounted != 1 ||
+        finished.parts[wing].damage != 0 || !finished.removed.contains(0))
+        throw std::runtime_error("incomplete box work");
+
     // Full closed loop on a traffic field, also exercised by the sanitizer build.
     std::vector<std::pair<Spec, Start>> entries;
     for (int i = 0; i < 12; ++i) {

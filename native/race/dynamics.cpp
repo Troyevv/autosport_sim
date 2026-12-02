@@ -22,7 +22,7 @@ void validate(const Tyre &t) {
 void validate(const Control &c) {
     require(in(c.throttle, 0, 1) && in(c.brake, 0, 1) && in(c.steer, -.65, .65) &&
                 in(c.clutch, 0, 1) && in(c.flag, 0, 2) && in(c.deploy, 0, 1) &&
-                in(c.preference, -1, 1),
+                in(c.preference, -1, 1) && in(c.load_limit, .1, 1),
             "invalid control");
 }
 double forward_delta(const Cursor &a, const State &b, double len) {
@@ -45,7 +45,7 @@ struct Step {
 };
 // Consume the tick in world-space intervals delimited by actual impacts.
 // Between impulses the centre follows a chord and yaw interpolates continuously.
-void resolve_contacts(std::vector<Step> &steps, const std::vector<Vehicle> &cars, std::int64_t tick,
+void resolve_contacts(std::vector<Step> &steps, std::vector<Vehicle> &cars, std::int64_t tick,
                       Batch &batch) {
     double now = 0;
     auto move = [&](double fraction) {
@@ -105,6 +105,9 @@ void resolve_contacts(std::vector<Step> &steps, const std::vector<Vehicle> &cars
         vb.y += impulse * ib * n.y;
         move(first);
         now = std::lerp(now, 1., first);
+        impact_damage(cars[ai], n, impulse * ia, (tick + now) * dt, batch, cars[bi].spec.id);
+        impact_damage(cars[bi], {-n.x, -n.y, -n.z}, impulse * ib, (tick + now) * dt, batch,
+                      cars[ai].spec.id);
         auto redirect = [&](Step &st, Vec v, bool reversing) {
             st.hit = true;
             auto &m = st.motion;
@@ -185,7 +188,7 @@ Sample sample(const Vehicle &car, std::int64_t tick) {
                     w.fy, w.lock, w.slip_power});
     }
     const auto &profile = car.profile;
-    if (!s.command.automatic || profile.speed.empty())
+    if (s.retired || s.cursor.road == Road::pit || !s.command.automatic || profile.speed.empty())
         row.insert(row.end(), {0., 0., 0.});
     else {
         double u = s.cursor.s / profile.step;
@@ -195,6 +198,11 @@ Sample sample(const Vehicle &car, std::int64_t tick) {
             row.push_back(std::lerp((*series)[i], (*series)[j], u - std::floor(u)));
     }
     row.insert(row.end(), {r.wheelspin, r.clutch, r.push_force});
+    row.insert(row.end(), {double(s.cursor.road == Road::pit), double(s.stop.phase),
+                           double(s.stop.driver), double(s.stop.mounted), double(s.retired)});
+    for (const auto &part : s.parts)
+        row.insert(row.end(),
+                   {part.distance, part.temperature, part.wear, part.damage, double(part.failed)});
     return row;
 }
 } // namespace
@@ -257,7 +265,50 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
                          start.d,
                          start.s,
                          road.frame(s.cursor.s, s.d)});
+        auto &car = cars_.back();
+        const auto &pit = track.ribbon(Road::pit);
+        car.merge_pit = pit.length();
+        car.merge_main = track.exit();
+        // Locate the upstream edge of the continuous exit overlap. Use the actual
+        // width on the pit side and the nose of the emerging vehicle.
+        while (car.merge_pit > car.spec.service.bay + car.spec.length) {
+            auto projected = road.project(pit.frame(car.merge_pit).point);
+            auto section = road.frame(projected[0]).section;
+            car.merge_main = projected[0];
+            if (projected[2] >
+                (projected[1] > 0 ? section.left : section.right) + car.spec.width * .5)
+                break;
+            car.merge_pit = std::max(0., car.merge_pit - 2.);
+        }
         initialise_driver(cars_.back(), env_);
+        init_service(cars_.back(), env_);
+        auto &cfg = cars_.back().spec.service;
+        require(!cfg.sets.empty() || (cfg.fitted[tyre_set].serial.empty() && !cfg.allowed),
+                "missing tyre inventory");
+        if (!cfg.sets.empty()) {
+            require(in(cfg.limit, 1, 30) && in(cfg.bay, 0, track_.ribbon(Road::pit).length()) &&
+                        in(cfg.offset, -30, 30) && in(cfg.tank, 1, 250) &&
+                        in(cfg.fuel_rate, 0, 15) && in(cfg.handover, 0, 300) &&
+                        in(cfg.wheel_time, 1, 180),
+                    "invalid pit configuration");
+            for (double value : {cfg.skill, cfg.precision, cfg.cohesion, cfg.fatigue})
+                require(in(value, 0, 1), "invalid mechanic profile");
+            require(cfg.sets.front().serial == cfg.fitted[tyre_set].serial,
+                    "mounted tyre identity mismatch");
+            std::set<std::string> tyre_ids;
+            for (auto &set : cfg.sets) {
+                require(!set.serial.empty() && tyre_ids.insert(set.serial).second &&
+                            in(set.defect, 0, 2),
+                        "invalid tyre inventory");
+                require(in(set.grip, .1, 3) && in(set.wear, .1, 5) && in(set.drain, 0, 50) &&
+                            in(set.tread, .1, 20) && in(set.shift, -100, 100),
+                        "invalid replacement compound");
+                for (auto &wheel : set.wheels)
+                    validate(wheel);
+            }
+        }
+        validate_service(cars_.back(), cars_.back().state, 0);
+        crews_[cfg.team.empty() ? car.spec.id : cfg.team].push_back(cars_.size() - 1);
     }
     require(track.overlaps(bodies).empty(), "overlapping grid envelopes");
     // Unwrap the occupied grid arc across zero, independent of entry order.
@@ -293,16 +344,33 @@ void Dynamics::enqueue(std::vector<Order> orders) {
         require(o.command.gear >= 0 && o.command.gear <= car->spec.gears,
                 "gear unavailable on entry");
         validate(o.command);
+        validate_jobs(*car, o.command.service);
     }
     orders_.swap(orders);
 }
 void Dynamics::restore(std::int64_t tick, std::vector<State> states, std::vector<Order> queue) {
     require(tick >= 0 && tick < 100000000000LL && states.size() == cars_.size(),
             "invalid checkpoint clock or field");
+    std::map<std::string, size_t> tyre_owner;
+    std::set<double> occupied_bays;
     for (size_t i = 0; i < states.size(); ++i) {
         const auto &s = states[i];
         const auto &p = cars_[i].spec;
-        require(s.cursor.s >= 0 && s.cursor.s < track_.ribbon(Road::circuit).length() &&
+        validate_service(cars_[i], s, tick);
+        const auto &service = p.service;
+        auto claim = [&](const std::string &serial) {
+            require(tyre_owner.emplace(serial, i).first->second == i, "conflicting tyre ownership");
+        };
+        if (!service.sets.empty()) {
+            claim(service.sets[s.stop.mounted].serial);
+            for (const auto &[idx, unused] : s.removed_parts)
+                claim(service.sets[idx].serial);
+            if (!s.stop.jobs.tyres.empty())
+                claim(s.stop.jobs.tyres);
+        }
+        if (s.stop.phase == Phase::working || s.stop.phase == Phase::release)
+            require(occupied_bays.insert(service.bay).second, "pit box occupied twice");
+        require(s.cursor.s >= 0 && s.cursor.s < track_.ribbon(s.cursor.road).length() &&
                     in(s.cursor.lap, -1e9, 1e9) && in(s.d, -1e7, 1e7) && in(s.v, 0, 200) &&
                     in(s.lateral_v, -200, 200) && in(s.heading, -3.15, 3.15) &&
                     in(s.fuel, 0, 250) && in(s.energy, 0, p.battery_kj) && in(s.gear, 1, p.gears) &&
@@ -345,6 +413,9 @@ void Dynamics::restore(std::int64_t tick, std::vector<State> states, std::vector
                         (id != p.id && std::any_of(cars_.begin(), cars_.end(),
                                                    [&](const auto &v) { return v.spec.id == id; })),
                     "unknown checkpoint opponent");
+        for (const auto &[idx, set] : s.removed)
+            for (const auto &wheel : set)
+                validate(wheel);
         validate(s.command);
     }
     // Called only on a freshly reconstructed session.
@@ -354,13 +425,16 @@ void Dynamics::restore(std::int64_t tick, std::vector<State> states, std::vector
     enqueue(std::move(queue));
     tick_ = tick;
     for (size_t i = 0; i < states.size(); ++i) {
-        cars_[i].frame = track_.ribbon(Road::circuit).frame(states[i].cursor.s, states[i].d);
+        cars_[i].frame =
+            track_.ribbon(states[i].cursor.road).frame(states[i].cursor.s, states[i].d);
         cars_[i].state = std::move(states[i]);
+        apply_condition(cars_[i]);
     }
 }
 void Dynamics::step(Batch &batch) {
     const auto &road = track_.ribbon(Road::circuit);
     const double len = road.length();
+    const size_t first_event = batch.events.size();
     size_t consumed = 0;
     while (consumed < orders_.size() && orders_[consumed].tick == tick_) {
         auto &o = orders_[consumed++];
@@ -372,6 +446,7 @@ void Dynamics::step(Batch &batch) {
                                     tick_ * dt, 0, it->state.completed_laps});
             it->state.mind.target.clear();
         }
+        request_stop(*it, o.command.service, tick_, batch, cars_);
         it->state.command = o.command;
     }
     if (consumed)
@@ -394,12 +469,28 @@ void Dynamics::step(Batch &batch) {
             }
         }
     }
+    // Every member of a shared crew observes the same clock, even mid-job.
+    for (const auto &[team, indices] : crews_) {
+        double previous = 0.;
+        bool working = false;
+        for (auto i : indices) {
+            const auto &s = cars_[i].state;
+            previous = std::max(previous, s.stop.crew_fatigue);
+            working |= !s.retired && s.stop.phase == Phase::working;
+        }
+        double updated = std::clamp(previous + (working ? dt / 600. : -dt / 7200.), 0., 1.);
+        for (auto i : indices)
+            cars_[i].state.stop.crew_fatigue = updated;
+    }
     std::vector<Step> steps(cars_.size());
     for (size_t i = 0; i < cars_.size(); ++i) {
         auto &car = cars_[i];
         auto &st = steps[i];
         const auto &s = car.state;
         const auto &p = car.spec;
+        if (tick_ % 25 == 0)
+            emergency_service(car, cars_, env_.water_mm, tick_, batch);
+        apply_condition(car);
         st.origin = s.cursor;
         st.initial_v = s.v;
         st.initial_distance = s.distance;
@@ -411,6 +502,8 @@ void Dynamics::step(Batch &batch) {
                 continue;
             const auto &other = cars_[j];
             const auto &t = other.state;
+            if (s.cursor.road != t.cursor.road)
+                continue;
             const double delta = ahead(s.cursor.s, t.cursor.s, len);
             if (delta > 160 || delta == 0)
                 continue;
@@ -426,13 +519,35 @@ void Dynamics::step(Batch &batch) {
                                      .5 * lateral * lateral / (wake_width * wake_width));
             st.wake = std::max(st.wake, signal);
         }
-        if (s.command.automatic) {
+        if (s.cursor.road == Road::circuit && !s.retired &&
+            (s.command.automatic || s.stop.phase == Phase::requested)) {
             plan(track_, car, env_, geometry_);
-            think(track_, env_, cars_, i, tick_, batch);
+            if (s.command.automatic)
+                think(track_, env_, cars_, i, tick_, batch);
         }
         const auto &mind = s.mind;
         double gap = mind.gap + (mind.lead_v - s.v) * (tick_ * dt - mind.sense_time);
-        st.input = control(track_, car, gap, mind.lead_v);
+        st.input = (s.cursor.road == Road::circuit && !s.retired)
+                       ? control(track_, car, gap, mind.lead_v)
+                       : Control{};
+        Phase previous = s.stop.phase;
+        st.input = pit_control(track_, car, cars_, st.input, tick_, batch);
+        if (previous == Phase::inbound && s.stop.phase == Phase::working) {
+            for (auto &mate : cars_) {
+                auto &pending = mate.state.stop;
+                if (&mate != &car && mate.spec.service.team == p.service.team &&
+                    (pending.phase == Phase::inbound || pending.phase == Phase::requested))
+                    pending.ready = std::max(
+                        pending.ready,
+                        s.stop.end + static_cast<std::int64_t>(std::ceil(
+                                         (1. + (1. - mate.spec.service.cohesion) * 2.) / dt)));
+            }
+        }
+        double limit = s.command.load_limit;
+        if (s.command.automatic && (s.parts[engine].diagnosed || s.parts[cooling].diagnosed))
+            limit = std::min(limit, .75);
+        st.input.throttle = std::min(st.input.throttle, limit);
+        st.input.deploy = std::min(st.input.deploy, limit);
         if (p.drs && env_.drs_enabled && env_.water_mm < .5 && st.input.drs &&
             st.input.brake == 0) {
             for (size_t z = 0; z < env_.zones.size(); ++z) {
@@ -449,7 +564,21 @@ void Dynamics::step(Batch &batch) {
         auto &st = steps[i];
         auto &s = car.state;
         s.contacted = false;
+        Frame before = car.frame;
+        double initial_d = s.d, initial_heading = s.heading;
         integrate(track_, car, env_, st.wake, st.drs, st.input);
+        // A ribbon's survey boundary need not be a wall. Only declared solid
+        // sections have a normal impulse; ordinary runoff retains its surface law.
+        double fraction = s.cursor.s / track_.ribbon(s.cursor.road).length();
+        bool wall =
+            s.cursor.road == Road::pit
+                ? fraction >= env_.pit_apron[0] && fraction < env_.pit_apron[1]
+                : std::any_of(
+                      env_.barrier_zones.begin(), env_.barrier_zones.end(),
+                      [&](auto &zone) { return fraction >= zone[0] && fraction < zone[1]; });
+        if (wall)
+            barrier_contact(car, track_, before, initial_d, initial_heading, (tick_ + 1) * dt,
+                            batch);
         st.impact_speed = s.v;
         st.impact_lateral = s.lateral_v;
         st.motion.to = pose(car.frame, s.heading);
@@ -465,15 +594,20 @@ void Dynamics::step(Batch &batch) {
         auto &s = car.state;
         const auto &st = steps[i];
 
+        const auto &active_road = track_.ribbon(s.cursor.road);
         double ds = forward_delta(st.origin, s, len);
         if (st.hit) {
             const auto impact = st.motion.to;
             s.distance = st.initial_distance + st.travel;
             // Invert the local horizontal frame. A global closest 3D point
             // can be on a different branch or station on a banked road.
-            double station = st.origin.s + ds;
+            double station = s.cursor.road == Road::circuit && st.origin.road == Road::circuit
+                                 ? st.origin.s + ds
+                                 : s.cursor.s;
             for (int iter = 0; iter < 8; ++iter) {
-                auto f = road.frame(station);
+                if (s.cursor.road == Road::pit)
+                    station = std::clamp(station, 0., active_road.length());
+                auto f = active_road.frame(station);
                 double dx = impact.centre.x - f.point.x, dy = impact.centre.y - f.point.y;
                 s.d = -dx * f.forward.y + dy * f.forward.x;
                 double error = dx * f.forward.x + dy * f.forward.y;
@@ -482,9 +616,14 @@ void Dynamics::step(Batch &batch) {
                 station += error / std::max(.35, 1 - f.curvature * s.d);
             }
             double lap = std::floor(station / len);
-            s.cursor = {Road::circuit, station - lap * len,
-                        st.origin.lap + static_cast<std::int64_t>(lap)};
-            car.frame = road.frame(s.cursor.s, s.d);
+            if (st.origin.road == s.cursor.road && s.cursor.road == Road::circuit)
+                s.cursor = {Road::circuit, station - lap * len,
+                            st.origin.lap + static_cast<std::int64_t>(lap)};
+            else if (st.origin.road == s.cursor.road)
+                s.cursor = track_.advance(st.origin, std::max(0., station - st.origin.s), false);
+            else
+                s.cursor.s = std::clamp(station, 0., std::nextafter(active_road.length(), 0.));
+            car.frame = track_.ribbon(s.cursor.road).frame(s.cursor.s, s.d);
             s.heading = std::remainder(impact.yaw - pose(car.frame, 0).yaw, 2 * std::acos(-1.));
             s.v = st.impact_speed;
             s.ay += (st.impact_lateral - s.lateral_v) / dt;
@@ -492,6 +631,14 @@ void Dynamics::step(Batch &batch) {
             s.ax = (s.v - st.initial_v) / dt;
             s.contacted = true;
         }
+        pit_progress(track_, car, st.origin, tick_ + 1, batch);
+        if (st.origin.road == Road::pit && s.cursor.road == Road::circuit && s.command.automatic)
+            plan(track_, car, env_, geometry_);
+        cool_removed_sets(car, env_);
+        update_parts(car, std::max(0., s.distance - st.initial_distance), env_, (tick_ + 1) * dt,
+                     batch);
+        if (s.retired)
+            cancel_retired_stop(s, tick_ + 1);
         auto &mind = s.mind;
         if (mind.launch_pending && (mind.rolling || s.v > .01)) {
             const char *kind = tick_ < mind.green_tick ? "false-start"
@@ -517,11 +664,13 @@ void Dynamics::step(Batch &batch) {
             mind.brake_ceiling =
                 std::min(1., mind.brake_ceiling + dt * (.035 + .05 * car.spec.driver.braking));
         s.contact_peers = st.peers;
-        double moved = forward_delta(st.origin, s, len);
+        double origin = race_station(track_, st.origin);
+        double moved =
+            (s.cursor.lap - st.origin.lap) * len + race_station(track_, s.cursor) - origin;
         if (moved <= 0)
             continue;
         auto crossing = [&](double gate) {
-            double travel = ahead(st.origin.s, gate, len);
+            double travel = ahead(origin, gate, len);
             if (travel == 0)
                 travel = len;
             return travel <= moved ? (tick_ + travel / moved) * dt : -1.;
@@ -540,6 +689,8 @@ void Dynamics::step(Batch &batch) {
             s.last_gate = finish;
             s.used_kj = s.recovered_kj = 0;
         }
+        if (st.origin.road == Road::pit || s.cursor.road == Road::pit)
+            continue;
         for (size_t z = 0; z < env_.zones.size(); ++z) {
             double t = crossing(std::fmod(env_.zones[z][0] * len - 150 + len, len));
             if (t >= 0)
@@ -563,8 +714,8 @@ void Dynamics::step(Batch &batch) {
         order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         const auto &u = cars_[a].state.cursor, &v = cars_[b].state.cursor;
-        return std::pair{u.lap + cars_[a].grid_lap, u.s} >
-               std::pair{v.lap + cars_[b].grid_lap, v.s};
+        return std::pair{u.lap + cars_[a].grid_lap, race_station(track_, u)} >
+               std::pair{v.lap + cars_[b].grid_lap, race_station(track_, v)};
     });
     for (size_t i = 0; i < order.size(); ++i) {
         auto &c = cars_[order[i]];
@@ -579,6 +730,18 @@ void Dynamics::step(Batch &batch) {
                                     {},
                                     int(i + 1)});
         pos = int(i + 1);
+    }
+    for (size_t i = first_event; i < batch.events.size(); ++i) {
+        auto &event = batch.events[i];
+        const auto car =
+            std::lower_bound(cars_.begin(), cars_.end(), event.entry,
+                             [](const auto &v, const auto &id) { return v.spec.id < id; });
+        if (!event.slot.empty())
+            event.sequence = ++car->state.technical_sequence;
+        if (event.slot.empty()) {
+            event.driver = car->state.stop.driver;
+            event.mounted = car->state.stop.mounted;
+        }
     }
     ++tick_;
 }

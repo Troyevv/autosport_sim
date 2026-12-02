@@ -316,9 +316,7 @@ def service_item(state, world, iid, item, used):
         item.update(
             repaired=True, status="inspection", rejected=False, queued=state["date"]
         )
-        state["components"]["condition"][iid] = dict(
-            components.condition(state, iid), damaged=False
-        )
+        components.repair_condition(state, iid)
         code = "repaired"
     else:
         item["checks"] += 1

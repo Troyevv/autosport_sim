@@ -19,14 +19,18 @@ double surface_factor(Surface material) {
         return .43;
     }
 }
-void heat_tyre(Tyre &t, const Spec &p, const Conditions &env, const Wheel &wheel, double speed,
-               double roughness, double h) {
-    const double work = wheel.slip_power;
+double rated_pressure(const Spec &p) {
+    double cold = p.kart ? 95. : 145.;
+    return cold + (cold + 101.325) * ((p.low_c + p.high_c) * .5 - 20) / 293.15;
+}
+void tyre_temperature(Tyre &t, const Spec &p, const Conditions &env, double work, double speed,
+                      double h, bool on_track) {
     const double capacity = std::max(1500., 250. * p.warmup_kj / (p.high_c - p.low_c));
     const double conduction = capacity * .07 * (t.surface - t.core);
-    const double convection =
-        capacity * (.00075 + .000025 * speed + .0015 * env.water_mm) * (t.surface - env.ambient);
-    const double contact = capacity * .0019 * (t.surface - env.track_c);
+    const double convection = capacity *
+                              (.00075 + .000025 * speed + .0015 * (on_track ? env.water_mm : 0.)) *
+                              (t.surface - env.ambient);
+    const double contact = on_track ? capacity * .0019 * (t.surface - env.track_c) : 0.;
     // Infrared loss from the exposed tread/sidewall, approximated as a black
     // rubber cylinder (emissivity 0.92). This increases strongly on a hot tyre.
     double area = 2 * std::numbers::pi * p.radius * (p.width * .14 + p.radius * .45);
@@ -34,6 +38,11 @@ void heat_tyre(Tyre &t, const Spec &p, const Conditions &env, const Wheel &wheel
                        (square(square(t.surface + 273.15)) - square(square(env.ambient + 273.15)));
     t.surface += h * (work - conduction - convection - contact - radiation) / (capacity * .32);
     t.core += h * (conduction - capacity * .00065 * (t.core - env.ambient)) / (capacity * .68);
+}
+void heat_tyre(Tyre &t, const Spec &p, const Conditions &env, const Wheel &wheel, double speed,
+               double roughness, double h) {
+    const double work = wheel.slip_power;
+    tyre_temperature(t, p, env, work, speed, h, true);
     double cold = std::max(0., (p.low_c - t.surface) / 35.);
     double hot = std::max(0., (t.surface - p.high_c) / 30.);
     const double duty = std::clamp(work / std::max(250., wheel.load * 1.4), 0., 8.);
@@ -53,6 +62,20 @@ void heat_tyre(Tyre &t, const Spec &p, const Conditions &env, const Wheel &wheel
     t.punctured = t.punctured || t.wear >= 1 || t.flat >= .98 || t.blister >= .98;
 }
 } // namespace
+void cool_removed_sets(Vehicle &car, const Conditions &env) {
+    auto &s = car.state;
+    for (auto &[index, wheels] : s.removed) {
+        double core = 0.;
+        double low = car.nominal->low_c + car.spec.service.sets[index].shift;
+        for (auto &wheel : wheels) {
+            tyre_temperature(wheel, car.spec, env, 0., 0., dt, false);
+            if (wheel.core < low - 18.)
+                wheel.hot = false;
+            core += .25 * wheel.core;
+        }
+        s.removed_parts.at(index).temperature = core;
+    }
+}
 Forces aerodynamics(const Spec &p, double v, double wake, bool drs, double roughness) {
     const double q = .5 * air_density * v * v;
     const double wing = p.wing_area * p.wing * (drs ? .77 : 1.);
@@ -80,8 +103,7 @@ double tyre_mu(const Spec &p, const Tyre &t, double load, double pressure, doubl
                double speed) {
     double outside = std::max({0., p.low_c - t.surface, t.surface - p.high_c});
     double thermal = std::max(.46, 1 - .00017 * square(outside));
-    const double rated_hot = (p.kart ? 95. : 145.) + ((p.kart ? 95. : 145.) + 101.325) *
-                                                         ((p.low_c + p.high_c) * .5 - 20) / 293.15;
+    const double rated_hot = rated_pressure(p);
     double inflation = std::max(.68, 1 - .000040 * square(pressure - rated_hot));
     double ageing = 1 - .20 * t.wear - .25 * t.wear * t.wear * t.wear - .16 * t.degradation -
                     .13 * t.grain - .16 * t.blister - .13 * t.flat - .006 * std::min(t.cycles, 8);
@@ -100,7 +122,7 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     const auto &p = car.spec;
     auto &r = car.reading;
     r = {};
-    const auto &road = track.ribbon(Road::circuit);
+    const auto &road = track.ribbon(s.cursor.road);
     const auto &frame = car.frame;
     const double v = s.v, mass = p.dry_mass + p.driver_mass + s.fuel;
     if (input.reverse != s.reversing) {
@@ -184,8 +206,14 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     const bool front_motor = p.deploy_floor > 0;
     double lateral_scale = 0;
     double sum_x = 0, sum_y = 0, applied_drive = 0, applied_motor = 0, regen_brake = 0;
-    auto front_section = road.frame(s.cursor.s + (1 - p.front_weight) * p.wheelbase).section;
-    auto rear_section = road.frame(s.cursor.s - p.front_weight * p.wheelbase).section;
+    auto axle_section = [&](double shift) {
+        double station = s.cursor.s + shift;
+        if (s.cursor.road == Road::pit)
+            station = std::clamp(station, 0., road.length());
+        return road.frame(station).section;
+    };
+    auto front_section = axle_section((1 - p.front_weight) * p.wheelbase);
+    auto rear_section = axle_section(-p.front_weight * p.wheelbase);
     for (int i = 0; i < 4; ++i) {
         bool f = i < 2, left = i % 2 == 0;
         double axle = f ? front : rear;
@@ -220,6 +248,7 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
                      ? std::clamp((brake_w - drive_w) / capacity - 1, 0., 1.)
                      : 0.;
         scale *= 1 - .18 * w.lock;
+        r.friction_brake_kw += brake_w * scale * v / 1000.;
         w.fx = request_x * scale;
         w.fy = request_y * scale;
         lateral_scale += (f ? front_share : 1 - front_share) * w.load / axle * scale;
@@ -248,6 +277,7 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
                              (p.battery_kj - s.energy) / h});
     if (p.lap_regen_kj > 0)
         regen = std::min(regen, std::max(0., p.lap_regen_kj - s.recovered_kj) / h);
+    r.friction_brake_kw = std::max(0., r.friction_brake_kw - regen);
     s.energy = std::clamp(s.energy + h * (regen - deployed), 0., p.battery_kj);
     s.used_kj += h * deployed;
     s.recovered_kj += h * regen;
@@ -266,6 +296,29 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     // external force and work only up to jogging speed, with the brake released.
     if (p.kart && input.push && v < 2.4 && input.brake < .02 && s.fuel > 0)
         r.push_force = std::min(.36 * p.driver_mass * gravity, 240. / std::max(.4, v));
+    if (s.mind.jam && s.parts[tyre_set].failed && v == 0. && s.lateral_v == 0. &&
+        input.throttle > 0. && input.brake == 0. && s.cursor.road == Road::circuit &&
+        frame.section.surface(s.d) == Surface::outside) {
+        // Can the driven axle ever pull this car out, even with ideal pressure,
+        // both wheels straight and the most favourable downhill direction?
+        // Front-axle hybrids cannot deploy below their homologated speed.
+        double bound = p.kart ? .36 * p.driver_mass * gravity : 0.;
+        bool cold = true;
+        for (size_t i : {2u, 3u}) {
+            auto tyre = s.tyres[i];
+            tyre.surface = std::max({tyre.surface, tyre.core, env.ambient, env.track_c});
+            cold &= tyre.surface < p.low_c; // hot tyres could recover as they cool
+            auto material = rear_section.surface(s.d + (i == 2 ? 1. : -1.) * p.width * .41);
+            double load = r.wheels[i].load;
+            bound += load * surface_factor(material) *
+                     tyre_mu(p, tyre, load, rated_pressure(p), env.water_mm, 0.);
+        }
+        if (cold) {
+            r.launch_bound_n = bound;
+            r.escape_resistance_n =
+                rolling - mass * normal_g * std::hypot(frame.grade, frame.section.crossfall);
+        }
+    }
     sum_x += r.push_force;
     r.clutch = input.clutch;
     double ax = (sum_x - aero.drag - rolling) / mass - direction * normal_g * frame.grade;
@@ -282,16 +335,18 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     const double ds = (travel * std::cos(heading_mid) - lateral_travel * std::sin(heading_mid)) /
                       std::max(.35, 1 - frame.curvature * s.d) / std::sqrt(1 + square(frame.grade));
     if (ds >= 0)
-        s.cursor = track.advance(s.cursor, ds, false);
+        s.cursor = track.advance(s.cursor, ds, !s.retired && s.stop.phase == Phase::requested);
     else {
         s.cursor.s += ds;
+        if (s.cursor.road == Road::pit)
+            s.cursor.s = std::max(0., s.cursor.s);
         if (s.cursor.s < 0) {
             s.cursor.s += road.length();
             --s.cursor.lap;
         }
     }
     s.d += travel * std::sin(heading_mid) + lateral_travel * std::cos(heading_mid);
-    auto next = road.frame(s.cursor.s, s.d);
+    auto next = track.ribbon(s.cursor.road).frame(s.cursor.s, s.d);
     double road_turn =
         std::atan2(frame.forward.x * next.forward.y - frame.forward.y * next.forward.x,
                    frame.forward.x * next.forward.x + frame.forward.y * next.forward.y);

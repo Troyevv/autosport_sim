@@ -3,12 +3,14 @@
 from dataclasses import asdict, dataclass
 from math import isfinite
 
-from .drivers import career_driver, profile
+from .drivers import career_crew, profile
+from ..teamwork import cohesion
 from .. import components
 from ..catalog import SEASON_LINEUP, lineup_for
 from ..components.catalog import SEASON_PARTS
 from ..manufacturer.profile import parameters
 from ..programme.rules import config_for
+from ..production.workshop import crew as workshop_crew, physical_faults
 from ..supplier_engineering import agreement
 
 
@@ -218,6 +220,12 @@ def freeze(
         for slot, (iid, drawing) in parts.items()
     }
     return dict(
+        life_m={
+            slot: drawing["parameters"].get("design_life_km", drawing["life_m"] / 1000)
+            * 1000
+            for slot, (_, drawing) in parts.items()
+        },
+        entrant=entry.get("entrant_id", entry["org"]),
         spec=spec,
         start=dict(
             v=8.0 if kart or gt or category == "Hypercar" else 0.0,
@@ -240,7 +248,54 @@ def freeze(
     )
 
 
-def opening_vehicle(entry_id, *, setup=None, compound=None, fuel=None, temp=25.0):
+def staff_condition(career, table, key):
+    value = career[table][key].get("fatigue", 0)
+    record = career["components"].get("race_staff", {}).get(key, {})
+    # Personnel stores whole percent. Keep fractional same-day race work and
+    # defer to personnel's normal recovery after the calendar advances.
+    exact = (
+        record["exact"]
+        if record.get("day") == career["date"] and record["percent"] == value
+        else value / 100
+    )
+    return dict(table=table, percent=value, exact=exact, session=record.get("session"))
+
+
+def pit_staff(chief, group=None):
+    skills = chief.get("skills", {})
+    speed = skills.get("Пит-стопы", 35)
+    precision = skills.get("Сборка", 35)
+    teamwork = skills.get("Координация", 35)
+    if group:
+        speed = (speed + group.get("speed", group.get("qualification", speed))) / 2
+        precision = (
+            precision + group.get("precision", group.get("qualification", precision))
+        ) / 2
+        if "team_days" in group and "motivation" in group:
+            teamwork = (teamwork + cohesion(group)) / 2
+    return dict(
+        skill=speed / 100,
+        precision=precision / 100,
+        cohesion=teamwork / 100,
+        fatigue=max(chief.get("fatigue", 0), (group or {}).get("fatigue", 0)) / 100,
+    )
+
+
+def admit_spares(row, available, requested):
+    requested = requested or {}
+    if set(requested) - available.keys():
+        raise ValueError("Tyre serial outside eligible team stock")
+    row["spares"] = {}
+    for serial, condition in available.items():
+        compound = requested.get(serial, row["compound"])
+        if compound not in compounds(row["category"]):
+            raise ValueError("Replacement compound outside category")
+        row["spares"][serial] = dict(compound=compound, condition=condition)
+
+
+def opening_vehicle(
+    entry_id, *, setup=None, compound=None, fuel=None, temp=25.0, spare_compounds=None
+):
     """Technical inspection of published starting serials without opening a career."""
     entry = SEASON_LINEUP["entries"][entry_id]
     car = SEASON_LINEUP["cars"][entry["car"]]
@@ -262,8 +317,33 @@ def opening_vehicle(entry_id, *, setup=None, compound=None, fuel=None, temp=25.0
         temp,
     )
 
-    person = SEASON_LINEUP["profiles"][entry["crew"][0]]
-    result["driver"] = profile(person, person["skills"], None)
+    people = SEASON_LINEUP["profiles"]
+    result["crew"] = [
+        profile(people[pid], people[pid]["skills"], None) for pid in entry["crew"]
+    ]
+    result["driver"] = result["crew"][0]
+    chief = next(
+        (
+            seat.get("person")
+            for seat in SEASON_LINEUP["assignments"].values()
+            if seat["org"] == entry["org"]
+            and seat["position"] == "chief-mechanic"
+            and seat["series"] in (None, entry["championship"])
+            and seat["entry"] in (None, entry_id)
+        ),
+        None,
+    )
+    result["mechanics"] = pit_staff(people.get(chief, {}))
+    tyre_spec = parts["tyre"][1]["id"]
+    admit_spares(
+        result,
+        {
+            iid: {}
+            for iid in SEASON_PARTS.by_org[entry["org"]]
+            if iid.endswith("/spare") and SEASON_PARTS.stock[iid]["spec"] == tyre_spec
+        },
+        spare_compounds,
+    )
     return result
 
 
@@ -277,18 +357,24 @@ def career_vehicle(
     temp=25.0,
     driver=None,
     wet=False,
+    spare_compounds=None,
 ):
     """Admit the fitted configuration on the date of the authoritative career state."""
     world = lineup_for(state)
     entry = world["entries"][entry_id]
     fitted = components.mounting(state, entry_id)
     parts = {slot: (iid, components.spec(state, iid)) for slot, iid in fitted.items()}
+    retained = state["components"].get("race_stock", {})
+    mounted_set = retained.get(fitted["tyre"], {}).get("tyres")
+    if mounted_set:
+        if compound and compound != mounted_set["compound"]:
+            raise ValueError("Mounted set already has a compound")
+        compound = mounted_set["compound"]
     contracts = {}
     for slot, (iid, drawing) in parts.items():
-        if (
-            not components.compatible(state, world, entry, drawing)
-            or components.condition(state, iid)["damaged"]
-        ):
+        if not components.compatible(
+            state, world, entry, drawing
+        ) or not components.serviceable(state, iid):
             raise ValueError(f"Ineligible fitted serial {iid}")
         if slot in {"engine", "tyre", "transmission"} and "market" in state:
             contract = agreement(state, world, entry, slot)
@@ -306,6 +392,66 @@ def career_vehicle(
         fuel,
         temp,
     )
-    result["driver"] = career_driver(state, world, entry, driver, wet)
+    result["crew"] = career_crew(state, world, entry, driver, wet)
+    result["driver"] = result["crew"][0]
+    result["condition"] = {
+        slot: components.condition(state, iid) for slot, iid in fitted.items()
+    }
+    chief = components.specialists(state, world, entry).get("chief-mechanic")
+    group = (
+        workshop_crew(state, entry["org"], False) if "collectives" in state else None
+    )
+    if group is None:
+        group = next(
+            (
+                g
+                for g in state.get("collectives", {}).values()
+                if g["org"] == entry["org"] and g["name"] == "Картинговые механики"
+            ),
+            None,
+        )
+    result["mechanics"] = pit_staff(state["people"].get(chief, {}), group)
+    staff = {}
+    if chief:
+        staff[chief] = staff_condition(state, "people", chief)
+    if group:
+        staff[group["id"]] = staff_condition(state, "collectives", group["id"])
+    if staff:
+        result["mechanics"]["fatigue"] = max(
+            worker["exact"] for worker in staff.values()
+        )
+    result["staff_basis"] = staff
+    tyre_spec = parts["tyre"][1]["id"]
+    admit_spares(
+        result,
+        {
+            iid: components.condition(state, iid)
+            for iid in components.stockroom(state, world, entry)
+            if components.spec(state, iid)["id"] == tyre_spec
+        },
+        spare_compounds,
+    )
+    result["faults"] = {}
+    result["stock_basis"] = {}
+    result["prior_parts"] = {}
+    result["prior_sets"] = {}
+    for iid in {*fitted.values(), *result["spares"]}:
+        current = components.condition(state, iid)
+        if "production" in state:
+            serial_fault, batch_fault = physical_faults(state, iid)
+            result["faults"][iid] = 2 if batch_fault else int(serial_fault)
+        record = components.race_condition(state, iid) or {}
+        result["stock_basis"][iid] = dict(
+            summary=dict(current), session=record.get("session")
+        )
+        if record:
+            result["prior_parts"][iid] = record["part"]
+            if record["tyres"]:
+                result["prior_sets"][iid] = record["tyres"]
+                if iid in result["spares"]:
+                    existing = record["tyres"]["compound"]
+                    if (spare_compounds or {}).get(iid, existing) != existing:
+                        raise ValueError("Used tyre serial already has a compound")
+                    result["spares"][iid]["compound"] = existing
     result["day"] = state["date"]
     return result

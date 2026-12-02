@@ -35,7 +35,9 @@ std::vector<Seen> observe(const Vehicle &ego, const std::vector<Vehicle> &field,
     double vision = (55 + 95 * m.attention) / (1 + .20 * water);
     std::vector<Seen> nearby;
     for (const auto &v : field) {
-        if (&ego == &v)
+        bool joining =
+            v.state.cursor.road == Road::pit && v.state.cursor.s >= v.merge_pit - v.spec.length;
+        if (&ego == &v || (v.state.cursor.road != s.cursor.road && !joining))
             continue;
         const auto &t = v.state;
         double ds = std::remainder(t.cursor.s - s.cursor.s, length);
@@ -50,6 +52,19 @@ std::vector<Seen> observe(const Vehicle &ego, const std::vector<Vehicle> &field,
         if (std::abs(ray.z) > 2 + .08 * physical)
             continue;
         double facing = ray.x * ego.frame.forward.x + ray.y * ego.frame.forward.y;
+        double speed = (t.reversing ? -1. : 1.) * t.v * std::cos(t.heading);
+        double drift = t.v * std::sin(t.heading) + t.lateral_v;
+        if (joining) {
+            if (physical > vision ||
+                std::abs(lateral_ray) > ego.frame.section.left + ego.frame.section.right)
+                continue;
+            double relative = pose(v.frame, t.heading).yaw - pose(ego.frame, 0).yaw;
+            speed = t.v * std::cos(relative) - t.lateral_v * std::sin(relative);
+            drift = t.v * std::sin(relative) + t.lateral_v * std::cos(relative);
+        } else if (crossing) {
+            speed = 0.;
+        }
+        crossing |= joining;
         if (crossing)
             ds = facing;
         if (ds > vision || ds < -(12 + 30 * m.attention) / (1 + .08 * water))
@@ -59,8 +74,8 @@ std::vector<Seen> observe(const Vehicle &ego, const std::vector<Vehicle> &field,
         nearby.push_back({v.spec.id,
                           ds,
                           crossing ? s.d + lateral_ray : t.d,
-                          crossing ? 0. : (t.reversing ? -1. : 1.) * t.v * std::cos(t.heading),
-                          t.v * std::sin(t.heading) + t.lateral_v,
+                          speed,
+                          drift,
                           .5 * (longitudinal(ego) + longitudinal(v)),
                           .5 * (lateral(ego) + lateral(v)),
                           ego.spec.driver.category != v.spec.driver.category,
@@ -607,6 +622,10 @@ void finish_attack(Vehicle &car, const std::vector<Vehicle> &field, double len, 
                                [](auto &v, const auto &id) { return v.spec.id < id; });
     if (it == field.end() || it->spec.id != m.target)
         return;
+    if (car.state.retired || it->state.retired || it->state.cursor.road != car.state.cursor.road) {
+        abort_attack(car, tick, b);
+        return;
+    }
     // A signed local separation is continuous over the timing line during a duel.
     double ahead = std::remainder(car.state.cursor.s - it->state.cursor.s, len);
     if (ahead <= .5 * (longitudinal(car) + longitudinal(*it)) + .25)
