@@ -353,7 +353,8 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     const double ds = (travel * std::cos(heading_mid) - lateral_travel * std::sin(heading_mid)) /
                       std::max(.35, 1 - frame.curvature * s.d) / std::sqrt(1 + square(frame.grade));
     if (ds >= 0)
-        s.cursor = track.advance(s.cursor, ds, !s.retired && s.stop.phase == Phase::requested);
+        s.cursor = track.advance(
+            s.cursor, ds, !s.retired && s.sport.flag != 6 && s.stop.phase == Phase::requested);
     else {
         s.cursor.s += ds;
         if (s.cursor.road == Road::pit)

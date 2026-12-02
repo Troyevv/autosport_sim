@@ -455,7 +455,7 @@ State decode(const py::dict &data, const Vehicle &car, int version) {
     bool legacy = version == 1;
     State x = car.state;
     if (version >= 5)
-        x.sport = load_sport(data["sport"].cast<py::dict>());
+        x.sport = load_sport(data["sport"].cast<py::dict>(), version);
     READ(d);
     READ(v);
     READ(lateral_v);
@@ -638,7 +638,7 @@ void bind_dynamics(py::module_ &m) {
                      row["command"] = encode(o.command);
                      orders.append(row);
                  }
-                 data["version"] = 5;
+                 data["version"] = 6;
                  data["world"] = world_checkpoint(d);
                  data["tick"] = d.tick();
                  data["states"] = states;
@@ -647,7 +647,7 @@ void bind_dynamics(py::module_ &m) {
              })
         .def("restore", [](Dynamics &d, const py::dict &checkpoint) {
             int version = checkpoint["version"].cast<int>();
-            if (version < 1 || version > 5)
+            if (version < 1 || version > 6)
                 throw std::invalid_argument("unsupported dynamics checkpoint");
             std::vector<State> states;
             auto saved = checkpoint["states"].cast<py::dict>();
@@ -666,6 +666,6 @@ void bind_dynamics(py::module_ &m) {
                                     (double(tick) - double(s.stop.started) - 1.) * dt / 600.);
             d.restore(tick, std::move(states), queue(checkpoint["queue"].cast<py::list>()));
             if (version >= 5)
-                load_world(d, checkpoint["world"].cast<py::dict>());
+                load_world(d, checkpoint["world"].cast<py::dict>(), version);
         });
 }

@@ -357,6 +357,17 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
     for (auto &car : cars_)
         car.grid_lap = car.grid_station < first ? 1 : 0;
 }
+void Dynamics::inherit_surface(const Dynamics &previous, double start_offset_s) {
+    require(tick_ == 0 && &previous.track_ == &track_ && start_offset_s >= previous.tick_ * dt &&
+                start_offset_s <= 7 * 86400 && start_offset_s == std::floor(start_offset_s),
+            "invalid weekend surface handover");
+    // Replay only the meteorological seconds between admissions, without pit
+    // work, competitors or a second race clock. Preserve traffic rubber and spray.
+    auto gap = previous.pavement_;
+    for (auto sec = (previous.tick_ + 49) / 50; sec < start_offset_s; ++sec)
+        gap.evolve(double(sec));
+    pavement_.restore(gap.strips(), gap.stations());
+}
 void Dynamics::enqueue(std::vector<Order> orders) {
     require(orders.size() + orders_.size() <= 32768, "control queue capacity exceeded");
     orders.insert(orders.end(), orders_.begin(), orders_.end());
@@ -537,10 +548,11 @@ void Dynamics::step(Batch &batch) {
     for (size_t i = 0; i < cars_.size(); ++i) {
         auto &car = cars_[i];
         auto &st = steps[i];
+        car.counted_lap = false;
         const auto &s = car.state;
         const auto &p = car.spec;
         double water = pavement_.sample(s.cursor, s.d).water;
-        if (tick_ % 25 == 0 && !s.sport.serving)
+        if (tick_ % 25 == 0 && !s.sport.serving && s.sport.flag != 6)
             emergency_service(car, cars_, water, env_.rules.active, tick_, batch);
         apply_condition(car);
         st.origin = s.cursor;
@@ -784,7 +796,7 @@ void Dynamics::step(Batch &batch) {
         double origin = race_station(track_, st.origin);
         double moved =
             (s.cursor.lap - st.origin.lap) * len + race_station(track_, s.cursor) - origin;
-        if (moved <= 0)
+        if (moved <= 0 || s.sport.flag == 6 || s.sport.finish >= 0 || s.retired)
             continue;
         auto crossing = [&](double gate) {
             double travel = ahead(origin, gate, len);
@@ -800,10 +812,19 @@ void Dynamics::step(Batch &batch) {
         double finish = crossing(0);
         if (finish >= 0 && s.cursor.lap > s.last_gate_index) {
             s.last_gate_index = s.cursor.lap;
-            if (s.last_gate >= 0 && s.mind.formation_done)
+            if (s.last_gate >= 0 && s.mind.formation_done) {
+                car.counted_lap = true;
+                if (env_.rules.active) {
+                    auto &history = s.sport.passages;
+                    if (history.size() == 4)
+                        history.erase(history.begin());
+                    history.push_back({double(s.completed_laps + 1), finish, race_clock(finish)});
+                }
                 batch.events.push_back({"lap", car.spec.id, "", finish, finish - s.last_gate,
                                         ++s.completed_laps, s.split_times});
+            }
             s.last_gate = finish;
+            s.sport.lap_suspension_s = env_.rules.suspend_clock ? direction_.suspended_s : 0.;
             s.used_kj = s.recovered_kj = 0;
         }
         if (st.origin.road == Road::pit || s.cursor.road == Road::pit)
@@ -839,6 +860,8 @@ void Dynamics::step(Batch &batch) {
     for (size_t i = 0; i < order.size(); ++i) {
         auto &c = cars_[order[i]];
         auto &pos = c.state.mind.position;
+        if (c.state.sport.flag == 6)
+            continue;
         if (pos != int(i + 1) && (pos || env_.race_start))
             batch.events.push_back({"position",
                                     c.spec.id,

@@ -6,24 +6,36 @@ from random import Random
 from _race_space import Road
 
 
-def weather_for(seed, kind, requested):
+def weather_for(seed, kind, requested, weekend, start_s, length):
     if requested is None:
-        # Draw once at admission, on an independent stream. Save the actual fronts.
-        rng = Random(f"weather-2025/1/{seed}")
+        # Sessions observe windows on one absolute weekend clock. Overlapping
+        # windows see the same moving fronts, including one already overhead.
+        rng = Random(f"weather-2025/2/{seed}/{weekend}")
+        wind = (rng.uniform(-5.0, 5.0), rng.uniform(-5.0, 5.0))
         fronts = []
-        if kind in {"race", "sprint"} and rng.random() < 0.30:
-            start = rng.uniform(10, 300)
+        for hour in range(24 * 8):
+            if rng.random() >= 0.24:
+                continue
+            begin = hour * 3600 + rng.uniform(0, 2800)
+            end = begin + rng.uniform(600, 5400)
+            centre, radius = rng.random(), rng.uniform(0.12, 0.75)
+            drift, rate = rng.uniform(-5, 5), rng.uniform(6, 80)
+            if end <= start_s:
+                continue
+            age = max(0.0, start_s - begin)
             fronts.append(
                 dict(
-                    start_s=start,
-                    end_s=start + rng.uniform(180, 1200),
-                    centre=rng.random(),
-                    radius=rng.uniform(0.09, 0.65),
-                    drift_m_s=rng.uniform(-6, 6),
-                    rain_mm_h=rng.uniform(6, 85),
+                    start_s=max(0.0, begin - start_s),
+                    end_s=end - start_s,
+                    centre=(centre + age * drift / length) % 1.0,
+                    radius=radius,
+                    drift_m_s=drift,
+                    rain_mm_h=rate,
                 )
             )
-        requested = {"fronts": fronts}
+        requested = dict(wind_x_m_s=wind[0], wind_y_m_s=wind[1], fronts=fronts)
+        if kind == "test":
+            requested = {}
     return {"wind_x_m_s": 0.0, "wind_y_m_s": 0.0, "fronts": [], **requested}
 
 
@@ -60,6 +72,12 @@ def bulletin(series, kind, layout, laps, duration_s):
         review=formula or series == "wec",
         deadline_laps=3 if formula else 2,
         time_s=5,
+        max_suspension_s=0,
+        suspend_clock=series != "wec",
+        previous_lap_countback=formula,
+        max_elapsed_s=(5400 if kind == "sprint" else 10800)
+        if series == "f1" and kind in {"race", "sprint"}
+        else 0,
         hold_s=10,
         drive_conversion=20 if formula else 30,
         stop_conversion=30 if formula else 40,

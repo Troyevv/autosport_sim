@@ -52,6 +52,31 @@ template <class T, class F> void sporting_fields(T &s, F f) {
     f("hold_s", s.hold_s);
     f("hold_complete", s.hold_complete);
 }
+template <class T, class F> void audit_fields(T &s, F f) {
+    f("prior_yaw", s.previous.yaw);
+    f("prior_lateral_v", s.previous.lateral_v);
+    f("prior_brake", s.previous.brake);
+    f("prior_disturbed", s.previous.disturbed);
+    f("recent_yaw", s.recent.yaw);
+    f("recent_lateral_v", s.recent.lateral_v);
+    f("recent_brake", s.recent.brake);
+    f("recent_disturbed", s.recent.disturbed);
+    f("passages", s.passages);
+    f("pit_restart_hold", s.pit_restart_hold);
+    f("awaiting_pit_exit", s.awaiting_pit_exit);
+    f("lap_suspension_s", s.lap_suspension_s);
+    f("suspended_progress", s.suspended_progress);
+    f("timing_gate", s.timing_gate);
+    f("gate_time", s.gate_time);
+    f("gate_speed", s.gate_speed);
+    f("gate_water", s.gate_water);
+    f("departure_speed", s.departure_speed);
+    f("departure_water", s.departure_water);
+    f("forced_excursion", s.forced_excursion);
+    f("forced_off_until", s.forced_off_until);
+    f("last_impact_tick", s.last_impact_tick);
+    f("excursion_compromised", s.excursion_compromised);
+}
 template <class T, class F> void case_fields(T &k, F f) {
     f("id", k.id);
     f("entry", k.entry);
@@ -73,12 +98,25 @@ Cursor point(double station, bool pit) {
 py::dict sporting_state(const SportingState &s) {
     py::dict d;
     sporting_fields(s, [&](auto key, const auto &v) { d[key] = v; });
+    audit_fields(s, [&](auto key, const auto &v) { d[key] = v; });
+    py::list clean;
+    for (const auto &[gate, sample] : s.clean_times)
+        clean.append(py::make_tuple(gate, sample));
+    d["clean_times"] = clean;
     d["service_kind"] = int(s.service_kind);
     return d;
 }
-SportingState load_sport(const py::dict &d) {
+SportingState load_sport(const py::dict &d, int version) {
     SportingState s;
     sporting_fields(s, [&](auto key, auto &v) { get(d, key, v); });
+    if (version >= 6) {
+        audit_fields(s, [&](auto key, auto &v) { get(d, key, v); });
+        for (auto item : d["clean_times"]) {
+            auto [i, times] = item.cast<std::pair<int, std::array<double, 6>>>();
+            if (!s.clean_times.emplace(i, times).second)
+                throw std::invalid_argument("duplicate clean timing interval");
+        }
+    }
     get_enum(d, "service_kind", s.service_kind, 6);
     return s;
 }
@@ -118,6 +156,17 @@ void configure_world(Conditions &env, const py::dict &data) {
         get(r, "must_finish", p.must_finish);
         get(r, "extra_lap", p.extra_lap);
         get(r, "pit_drive_through", p.pit_drive_through);
+        if (r.contains("max_suspension_s"))
+            get(r, "max_suspension_s", p.max_suspension_s);
+        if (r.contains("previous_lap_countback"))
+            get(r, "previous_lap_countback", p.previous_lap_countback);
+        if (r.contains("suspend_clock"))
+            get(r, "suspend_clock", p.suspend_clock);
+        if (r.contains("max_elapsed_s"))
+            get(r, "max_elapsed_s", p.max_elapsed_s);
+        if (!((p.max_suspension_s == 0 || p.max_suspension_s >= 5) && p.max_suspension_s <= 86400 &&
+              p.max_elapsed_s >= 0 && p.max_elapsed_s <= 172800))
+            throw std::invalid_argument("invalid suspension limit");
         get(r, "classified_fraction", p.classified_fraction);
         if (!(p.classified_fraction >= 0 && p.classified_fraction <= 1) ||
             !(p.time_s > 0 && p.time_s <= 120 && p.hold_s > 0 && p.hold_s <= 120 &&
@@ -150,19 +199,22 @@ py::dict world_checkpoint(const Dynamics &d) {
     for (const auto &k : rc.cases) {
         py::dict row;
         case_fields(k, [&](auto key, const auto &v) { row[key] = v; });
+        row["yield_paused"] = k.yield_paused;
         row["remedy"] = int(k.remedy);
         row["status"] = int(k.status);
         cases.append(row);
     }
-    return py::dict("strips"_a = strips, "stations"_a = sky, "hazards"_a = hazards,
-                    "cases"_a = cases, "mode"_a = int(rc.mode), "since"_a = rc.since,
-                    "resume_at"_a = rc.resume_at, "train"_a = rc.train, "flooded"_a = rc.flooded,
-                    "gathered"_a = rc.gathered, "sc_road"_a = int(rc.safety_car.road),
-                    "sc_s"_a = rc.safety_car.s, "sc_lap"_a = rc.safety_car.lap,
-                    "final_lap"_a = rc.final_lap, "sc_speed"_a = rc.speed,
-                    "chequered"_a = rc.chequered, "suspended_s"_a = rc.suspended_s);
+    return py::dict(
+        "strips"_a = strips, "stations"_a = sky, "hazards"_a = hazards,
+        "countback_before"_a = rc.countback_before, "restart_order"_a = rc.restart_order,
+        "rolling_restart"_a = rc.rolling_restart, "ended_under_red"_a = rc.ended_under_red,
+        "cases"_a = cases, "mode"_a = int(rc.mode), "since"_a = rc.since,
+        "resume_at"_a = rc.resume_at, "train"_a = rc.train, "flooded"_a = rc.flooded,
+        "gathered"_a = rc.gathered, "sc_road"_a = int(rc.safety_car.road),
+        "sc_s"_a = rc.safety_car.s, "sc_lap"_a = rc.safety_car.lap, "final_lap"_a = rc.final_lap,
+        "sc_speed"_a = rc.speed, "chequered"_a = rc.chequered, "suspended_s"_a = rc.suspended_s);
 }
-void load_world(Dynamics &d, const py::dict &w) {
+void load_world(Dynamics &d, const py::dict &w, int version) {
     std::vector<Pavement::Strip> strips;
     for (auto item : w["strips"]) {
         auto values = item.cast<std::array<std::array<double, 3>, Pavement::lanes>>();
@@ -176,6 +228,12 @@ void load_world(Dynamics &d, const py::dict &w) {
         sky.push_back({a[0], a[1], a[2]});
     }
     RaceControl rc;
+    if (version >= 6) {
+        get(w, "countback_before", rc.countback_before);
+        get(w, "restart_order", rc.restart_order);
+        get(w, "rolling_restart", rc.rolling_restart);
+        get(w, "ended_under_red", rc.ended_under_red);
+    }
     get_enum(w, "mode", rc.mode, 6);
     get_enum(w, "sc_road", rc.safety_car.road, 1);
     get(w, "sc_s", rc.safety_car.s);
@@ -203,13 +261,21 @@ void load_world(Dynamics &d, const py::dict &w) {
         auto row = item.cast<py::dict>();
         auto &k = rc.cases.emplace_back();
         case_fields(k, [&](auto key, auto &v) { get(row, key, v); });
+        if (row.contains("yield_paused"))
+            get(row, "yield_paused", k.yield_paused);
         get_enum(row, "remedy", k.remedy, 6);
         get_enum(row, "status", k.status, 3);
+    }
+    if (version == 5 && (rc.mode == Neutral::red || rc.mode == Neutral::restarting)) {
+        rc.mode = Neutral::red;
+        rc.rolling_restart = (rc.safety_car.road == Road::circuit);
     }
     d.restore_world(std::move(strips), std::move(sky), std::move(rc));
 }
 void world_methods(py::class_<Dynamics> &type) {
-    type.def("surface",
+    type.def("inherit_surface", &Dynamics::inherit_surface,
+             py::call_guard<py::gil_scoped_release>())
+        .def("surface",
              [](const Dynamics &d, double station, double offset, bool pit) {
                  if (!std::isfinite(offset))
                      throw std::invalid_argument("invalid observation offset");
@@ -238,7 +304,9 @@ void world_methods(py::class_<Dynamics> &type) {
                                              "offset_m"_a = h.offset, "recovery"_a = h.recovery));
                  return py::dict("tick"_a = d.tick(), "mode"_a = int(rc.mode), "since"_a = rc.since,
                                  "flags"_a = flags, "hazards"_a = hazards, "train"_a = rc.train,
-                                 "gathered"_a = rc.gathered,
+                                 "gathered"_a = rc.gathered, "restart_order"_a = rc.restart_order,
+                                 "race_clock_s"_a = d.race_clock(d.tick() * dt),
+                                 "ended_under_red"_a = rc.ended_under_red,
                                  "safety_car"_a =
                                      py::dict("station_m"_a = rc.safety_car.s,
                                               "pit"_a = (rc.safety_car.road == Road::pit),

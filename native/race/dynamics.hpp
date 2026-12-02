@@ -204,6 +204,7 @@ struct Vehicle {
     std::array<int, slot_count> health_bins{};
     double merge_pit{}, merge_main{}; // start of the shared pavement, derived from the ribbons
     std::vector<Profile> recent_profiles;
+    bool counted_lap{};               // crossing confirmed during this integration step
     int grid_lap = 0;                 // initial epoch for a grid straddling the timing line
 };
 void init_service(Vehicle &car, const Conditions &env);
@@ -239,6 +240,11 @@ void finish_attack(Vehicle &car, const std::vector<Vehicle> &field, double lengt
 Control control(const Track &track, const Vehicle &car, double gap, double leader_v);
 void integrate(const Track &track, Vehicle &car, const Conditions &env, double wake, bool drs,
                Control input, double seconds = dt);
+void record_clean_times(Vehicle &, bool legal, double from, double to, double length,
+                        std::int64_t tick);
+void compare_clean_passage(const Vehicle &, double end, double length,
+                           std::map<std::string, double> &evidence);
+
 class Dynamics {
   public:
     Dynamics(const Track &track, Conditions conditions,
@@ -249,9 +255,13 @@ class Dynamics {
     const auto &cars() const { return cars_; }
     const auto &orders() const { return orders_; }
     const auto &pavement() const { return pavement_; }
+    double race_clock(double wall) const {
+        return wall - (env_.rules.suspend_clock ? direction_.suspended_s : 0.);
+    }
     const auto &direction() const { return direction_; }
     void restore_world(std::vector<Pavement::Strip>, std::vector<StationWeather>, RaceControl);
     std::vector<Classification> classification() const;
+    void inherit_surface(const Dynamics &previous, double start_offset_s);
     void review(int case_id, const std::string &entry);
     void restore(std::int64_t tick, std::vector<State> states, std::vector<Order> queue);
 
@@ -269,6 +279,7 @@ class Dynamics {
     void investigate(const Vehicle &car, std::string other, std::string reason,
                      std::map<std::string, double> evidence, Batch &batch);
     void decide_cases(Batch &batch);
+    void investigate_contact(Vehicle &, Vehicle &, const std::map<std::string, double> &, Batch &);
     std::map<std::string, std::vector<size_t>> crews_;
     GeometryCache geometry_;
     std::vector<Order> orders_;

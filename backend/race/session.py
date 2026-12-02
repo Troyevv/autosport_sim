@@ -2,11 +2,13 @@
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from datetime import date
+from math import isfinite
 from threading import Lock
 from itertools import groupby
 from hashlib import sha256
 
-from _race_space import Dynamics
+from _race_space import Dynamics, Road
 
 from .direction import bulletin, weather_for
 from .service import (
@@ -160,6 +162,9 @@ class Session:
         distance_laps=None,
         duration_s=None,
         sporting_rules=None,
+        weekend_id=None,
+        session_id=None,
+        weekend_start_s=None,
     ):
         if kind not in {"test", "practice", "qualifying", "sprint", "race"}:
             raise ValueError("Unknown session kind")
@@ -197,7 +202,32 @@ class Session:
             raise ValueError("Empty session field")
         if kind != "test" and len({row["series"] for row in field}) != 1:
             raise ValueError("Competition requires one championship bulletin")
-        weather = deepcopy(weather_for(seed, kind, weather))
+        weekend_id = weekend_id or layout_id
+        session_id = session_id or kind
+        if weekend_start_s is None:
+            weekend_start_s = {
+                "test": 0,
+                "practice": 36000,
+                "qualifying": 50400,
+                "sprint": 45000,
+                "race": 54000,
+            }[kind]
+        if (
+            not isfinite(weekend_start_s)
+            or not 0 <= weekend_start_s <= 7 * 86400
+            or weekend_start_s != int(weekend_start_s)
+        ):
+            raise ValueError("Invalid weekend session time")
+        weather = deepcopy(
+            weather_for(
+                seed,
+                kind,
+                weather,
+                weekend_id,
+                weekend_start_s,
+                layout.track.ribbon(Road.circuit).length,
+            )
+        )
         rules = deepcopy(
             sporting_rules
             or bulletin(field[0]["series"], kind, layout, distance_laps, duration_s)
@@ -213,6 +243,9 @@ class Session:
             water_mm=water_mm,
             drs_enabled=drs_enabled,
             kind=kind,
+            weekend_id=weekend_id,
+            session_id=session_id,
+            weekend_start_s=weekend_start_s,
             formation=formation,
             weather=weather,
             sporting_rules=rules,
@@ -240,7 +273,16 @@ class Session:
         self._native = Dynamics(layout.track, conditions, field)
 
     @classmethod
-    def for_event(cls, state, event_id, entries, *, options=None, **conditions):
+    def for_event(
+        cls,
+        state,
+        event_id,
+        entries,
+        *,
+        options=None,
+        previous_session=None,
+        **conditions,
+    ):
         """Resolve the calendar layout and admit dated career serials in grid order."""
         world = lineup_for(state)
         event = next((e for e in world["events"] if e["id"] == event_id), None)
@@ -287,7 +329,40 @@ class Session:
                     )
                 spare["compound"] = nominations.setdefault(serial, default)
         conditions.setdefault("seed", state["setup"]["seed"])
-        return cls(event_layout(event), field, **conditions)
+        kind = conditions.get("kind", "test")
+        days = (
+            date.fromisoformat(state["date"]) - date.fromisoformat(event["start"])
+        ).days
+        hours = {"test": 9, "practice": 10, "qualifying": 16, "sprint": 12, "race": 15}
+        conditions.setdefault(
+            "weekend_id", f"{event['series']}/{event['start']}/{event_id}"
+        )
+        conditions.setdefault("session_id", f"{event_id}/{state['date']}/{kind}")
+        # The calendar has day precision. Use a stable minute within the published
+        # session hour unless the caller supplies the actual weekend start time.
+        minute = (
+            int.from_bytes(
+                sha256(conditions["session_id"].encode()).digest()[:2], "big"
+            )
+            % 60
+        )
+        conditions.setdefault(
+            "weekend_start_s", days * 86400 + hours[kind] * 3600 + minute * 60
+        )
+        session = cls(event_layout(event), field, **conditions)
+        if previous_session is not None:
+            with previous_session._lock:
+                before, after = previous_session._config, session._config
+                if any(
+                    before[key] != after[key]
+                    for key in ("weekend_id", "layout_id", "layout_version", "seed")
+                ):
+                    raise ValueError(
+                        "Surface handover requires the same event, layout and weather seed"
+                    )
+                offset = after["weekend_start_s"] - before["weekend_start_s"]
+                session._native.inherit_surface(previous_session._native, offset)
+        return session
 
     def _inventory(self):
         with self._lock:
@@ -348,7 +423,7 @@ class Session:
         with self._lock:
             return dict(
                 version=1,
-                physics_revision=6,
+                physics_revision=7,
                 config=deepcopy(self._config),
                 native=self._native.checkpoint(),
             )
@@ -362,9 +437,13 @@ class Session:
             4,
             5,
             6,
+            7,
         }:
             raise ValueError("Unsupported race physics checkpoint")
-        if saved.get("physics_revision") == 6 and saved["native"]["version"] != 5:
+        if (
+            saved.get("physics_revision", 1) >= 6
+            and saved["native"]["version"] != saved["physics_revision"] - 1
+        ):
             raise ValueError("Missing world state in current checkpoint")
         config = deepcopy(saved["config"])
         if saved.get("physics_revision", 1) < 6:
@@ -517,7 +596,7 @@ class Session:
                     }
                 )
             end_us = round(event["time_s"] * 1e6)
-            if event["kind"] in {"weather", "flag", "sc-gathered"}:
+            if event["kind"] in {"weather", "flag", "sc-gathered", "race-ended"}:
                 scope = context.model_dump(
                     include=set(SessionScope.model_fields)
                     - set(FactContext.model_fields)

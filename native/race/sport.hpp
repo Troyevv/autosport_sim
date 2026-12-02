@@ -12,6 +12,8 @@ struct SportingRules {
     double classified_fraction{};
     int deadline_laps{3};
     double time_s{5}, drive_conversion{20}, stop_conversion{30}, hold_s{10}, caution_speed{22};
+    bool suspend_clock{true}, previous_lap_countback{};
+    double max_suspension_s{}, max_elapsed_s{};
     int distance_laps{};
     double duration_s{};
 };
@@ -19,7 +21,7 @@ struct Case {
     int id{};
     std::string entry, other, reason;
     std::map<std::string, double> evidence;
-    std::int64_t opened{}, decided{}, due_lap{};
+    std::int64_t opened{}, decided{}, due_lap{}, yield_paused{};
     Remedy remedy{};
     Verdict status{};
     bool reconsidered{}, review_pending{};
@@ -35,17 +37,21 @@ struct RaceControl {
     std::int64_t since{}, resume_at{};
     Cursor safety_car{Road::pit, 0, 0};
     double speed{};
-    bool gathered{}, flooded{};
+    bool gathered{}, flooded{}, rolling_restart{}, ended_under_red{};
+    std::vector<std::string> restart_order;
     std::vector<std::string> train;
     std::vector<Hazard> hazards;
     std::vector<Case> cases;
     std::int64_t final_lap{};
+    double countback_before{-1};
     double chequered{-1}, suspended_s{};
 };
 struct Approach {
     std::int64_t tick{-1};
     double progress{}, offset{}, speed{};
     bool on_track{};
+    double yaw{}, lateral_v{}, brake{};
+    bool disturbed{};
 };
 struct SportingState {
     Approach previous, recent;
@@ -59,6 +65,17 @@ struct SportingState {
     std::int64_t hold_until{}, finish_laps{}, released_at{-1000};
     std::int64_t stranded_since{-1};
     double stranded_distance{}, start_progress{};
+    // Credited lap, wall timestamp and official clock, oldest first.
+    std::vector<std::array<double, 3>> passages;
+    bool pit_restart_hold{}, awaiting_pit_exit{};
+    double suspended_progress{}, lap_suspension_s{};
+    // Last unbroken, legal passage through each 10 m timing interval:
+    // start, end, entry speed, water depth, tyre-set index, lap epoch.
+    std::map<int, std::array<double, 6>> clean_times;
+    std::int64_t timing_gate{-1};
+    double gate_time{}, gate_speed{}, gate_water{}, departure_speed{}, departure_water{};
+    bool excursion_compromised{}, forced_excursion{};
+    std::int64_t forced_off_until{}, last_impact_tick{-1000};
     std::string outside_peer;
 };
 struct Classification {

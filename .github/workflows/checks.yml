@@ -66,5 +66,5 @@ jobs:
           version: '0.13.9'
       - run: uv sync --locked --python 3.12
       - run: uv run --locked python scripts/build_race.py --test
-      - run: uv run --locked python -m pytest -q backend/test_race_space.py backend/test_race_dynamics.py backend/test_race_drivers.py backend/test_race_service.py backend/test_race_direction.py
+      - run: uv run --locked python -m pytest -q backend/test_race_space.py backend/test_race_dynamics.py backend/test_race_drivers.py backend/test_race_service.py backend/test_race_direction.py backend/test_race_direction_audit.py
       - run: python tests/windows_launcher.py

@@ -357,6 +357,25 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
         hold.ignition = false;
         return hold;
     }
+    if (s.sport.flag == 6) {
+        // Move absolute work deadlines together; partially transferred fuel and
+        // completed work stay intact. The stationary penalty clock also pauses.
+        if (stop.ready > tick)
+            ++stop.ready;
+        if (stop.phase == Phase::working) {
+            ++stop.started;
+            ++stop.end;
+            ++stop.driver_at;
+            ++stop.wheels_at;
+            ++stop.repair_at;
+            ++stop.fuel_from;
+            ++stop.fuel_until;
+        }
+        if (s.sport.hold_until)
+            ++s.sport.hold_until;
+        hold.ignition = false;
+        return hold;
+    }
     if (s.sport.hold_until && !s.sport.hold_complete &&
         (s.v >= .45 || std::abs(s.d - cfg.offset) >= car.spec.width * .6 ||
          std::abs(s.cursor.s - cfg.bay) > car.spec.length * .5))
