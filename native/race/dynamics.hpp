@@ -8,6 +8,69 @@
 
 namespace race {
 inline constexpr double dt = .02, gravity = 9.80665, air_density = 1.225;
+enum Slot {
+    chassis,
+    cooling,
+    engine,
+    brakes,
+    wing,
+    floor_panel,
+    suspension,
+    transmission,
+    tyre_set,
+    slot_count
+};
+inline constexpr std::array<const char *, slot_count> slots{"chassis",    "cooling",      "engine",
+                                                            "brakes",     "rear-wing",    "floor",
+                                                            "suspension", "transmission", "tyre"};
+struct Part {
+    double distance{}, temperature{}, wear{}, damage{}, hazard_left{};
+    bool failed{}, diagnosed{};
+};
+struct Fit {
+    std::string serial;
+    double life{};
+    Part initial;
+    int defect{}; // 1 individual serial, 2 manufacturing batch
+};
+struct ServiceRequest {
+    bool box{}, repair{};
+    std::string tyres, driver;
+    double fuel{};
+};
+struct Tyre {
+    double surface{}, core{}, wear{}, degradation{}, grain{}, blister{}, flat{};
+    int cycles{};
+    bool hot{}, punctured{};
+};
+struct Compound {
+    std::string serial;
+    double grip, wear, drain, shift, tread;
+    Part initial;
+    std::array<Tyre, 4> wheels;
+    int defect{};
+};
+struct ServiceConfig {
+    std::array<Fit, slot_count> fitted;
+    std::string team;
+    std::vector<Driver> drivers;
+    std::vector<Compound> sets;
+    double bay{}, offset{}, limit{}, tank{}, fuel_rate{}, wheel_time{}, handover{};
+    double skill{}, precision{}, cohesion{}, fatigue{};
+    bool allowed{}, serial_fuel{};
+};
+enum class Phase { track, requested, inbound, working, release, outbound };
+struct Stop {
+    Phase phase{};
+    ServiceRequest jobs;
+    std::int64_t ready{}, entered{}, started{}, end{};
+    std::int64_t fuel_from{}, fuel_until{}, wheels_at{}, repair_at{}, driver_at{};
+    double fuel_added{}, reference_s{}, service_s{}, queue_s{}, crew_fatigue{};
+    double entry_time{}, clean_entry = -1., clean_transit = -1.;
+    bool waiting{}, unsafe{}, measured_reference{};
+    int mounted{}, driver{};
+    std::uint64_t rng = 1;
+};
 struct Spec {
     std::string id;
     double length, width, height, wheelbase, cg_height, front_weight, driver_mass;
@@ -24,6 +87,7 @@ struct Spec {
     std::array<double, 4> cold_kpa;
     bool abs, drs, kart;
     Driver driver;
+    ServiceConfig service;
 };
 struct Conditions {
     double ambient, track_c, water_mm;
@@ -32,12 +96,10 @@ struct Conditions {
     std::vector<double> sectors;
     std::uint64_t seed{};
     bool race_start = false, formation = false;
+    std::array<double, 2> pit_apron{};
+    std::vector<std::array<double, 2>> barrier_zones;
 };
-struct Tyre {
-    double surface{}, core{}, wear{}, degradation{}, grain{}, blister{}, flat{};
-    int cycles{};
-    bool hot{}, punctured{};
-};
+
 struct Start {
     double s, d, v, fuel, energy, heading;
     std::array<Tyre, 4> tyres;
@@ -51,6 +113,8 @@ struct Control {
     double throttle{}, brake{}, steer{}, deploy = 1, preference = 0;
     bool drs = true;
     int flag = 0; // 0 green, 1 neutralised, 2 approach pit entry
+    ServiceRequest service;
+    double load_limit = 1.;
     int gear = 0; // zero selects the automatic shift controller
 };
 struct Order {
@@ -71,6 +135,13 @@ struct State {
     std::array<Tyre, 4> tyres;
     Control command;
     Mind mind;
+    Stop stop;
+    std::array<Part, slot_count> parts;
+    bool retired{};
+    std::uint64_t technical_sequence{};
+    std::map<int, std::array<Tyre, 4>> removed;
+    std::map<int, Part> removed_parts;
+    std::map<int, Mind> resting;
 };
 struct Forces {
     double drag, lift, front_fraction, airflow;
@@ -79,6 +150,7 @@ struct Wheel {
     double load, pressure, mu, fx, fy, lock, slip_power;
 };
 struct Reading {
+    double friction_brake_kw{};
     double rpm{}, power{}, electric_kw{}, drag{}, lift{}, airflow{}, wake{}, ax{}, ay{};
     double throttle{}, brake{}, steer{}, drs{}, front_aero{}, shift{}, wheelspin{}, clutch = 1,
                                                                                     push_force{};
@@ -90,6 +162,10 @@ struct Event {
     std::int64_t lap;
     std::vector<double> split_times;
     int position{};
+    std::string slot, cause;
+    std::map<std::string, double> measures;
+    int driver{}, mounted{};
+    std::uint64_t sequence{};
 };
 using Sample = std::vector<double>;
 struct Batch {
@@ -116,8 +192,30 @@ struct Vehicle {
     std::vector<double> ratios;
     double grid_offset, grid_station;
     Frame frame; // ribbon frame at the current centre, derived from cursor and d
-    int grid_lap = 0; // initial epoch for a grid straddling the timing line
+    std::shared_ptr<const Spec> nominal;
+    std::uint64_t seed{};
+    std::array<int, slot_count> health_bins{};
+    double merge_pit{}, merge_main{}; // start of the shared pavement, derived from the ribbons
+    int grid_lap = 0;                 // initial epoch for a grid straddling the timing line
 };
+void init_service(Vehicle &car, const Conditions &env);
+void apply_condition(Vehicle &car);
+void cool_removed_sets(Vehicle &car, const Conditions &env);
+void update_parts(Vehicle &car, double travel, const Conditions &env, double time, Batch &batch);
+void impact_damage(Vehicle &car, Vec normal, double delta_v, double time, Batch &batch,
+                   const std::string &other, const char *cause = "contact");
+void barrier_contact(Vehicle &car, const Track &track, const Frame &before, double initial_d,
+                     double initial_heading, double time, Batch &batch);
+void emergency_service(Vehicle &car, const std::vector<Vehicle> &field, double water,
+                       std::int64_t tick, Batch &batch);
+void validate_jobs(const Vehicle &car, const ServiceRequest &req);
+void request_stop(Vehicle &car, const ServiceRequest &req, std::int64_t tick, Batch &batch,
+                  const std::vector<Vehicle> &field);
+Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle> &field,
+                    Control input, std::int64_t tick, Batch &batch);
+void pit_progress(const Track &track, Vehicle &car, Cursor from, std::int64_t tick, Batch &batch);
+double race_station(const Track &track, Cursor position);
+void validate_service(const Vehicle &car, const State &s, std::int64_t tick);
 Forces aerodynamics(const Spec &p, double v, double wake, bool drs, double roughness);
 double tyre_mu(const Spec &p, const Tyre &t, double load, double pressure, double water,
                double speed);

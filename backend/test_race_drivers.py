@@ -347,7 +347,12 @@ def test_full_grid_tactics_and_progress(series, track):
     assert counts["blocked"] - counts["recovered"] == sum(
         v["driver_state"]["jam"] for v in states.values()
     )
-    assert all(v["distance"] > prior[eid]["distance"] + 1 for eid, v in states.items())
+    assert sum(v["retired"] for v in states.values()) == counts["retirement"]
+    assert all(
+        v["distance"] > prior[eid]["distance"] + 1
+        for eid, v in states.items()
+        if not v["retired"]
+    )
     pending = sum(bool(v["driver_state"]["target"]) for v in states.values())
     assert (
         counts["attack"] + counts["counterattack"]

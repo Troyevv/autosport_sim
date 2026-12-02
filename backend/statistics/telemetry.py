@@ -149,7 +149,13 @@ def permitted(viewer, header):
         ):
             continue
         grant = support_on({"support": [assignment]}, assignment["advisor"], header.day)
-        if visible_channels(grant, scope, header.day, viewer["org"], [header.channel]):
+        channel = {
+            "component_distance_m": "distance",
+            "component_temperature_c": "temperature",
+            "component_wear": "wear",
+            "component_failed": "failure_observed",
+        }.get(header.channel, header.channel)
+        if visible_channels(grant, scope, header.day, viewer["org"], [channel]):
             return True
     return False
 

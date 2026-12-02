@@ -174,9 +174,9 @@ void plan(const Track &track, Vehicle &car, const Conditions &env, GeometryCache
     mu = (grip_bin + .3) / 10.;
     mass = (mass_bin + .5) * 10.;
     if (!profile.candidates) {
-        auto &shared = cache[{p.kart, p.width, p.wheelbase, p.power_kw}];
+        auto &shared = cache[{p.kart, p.width, p.wheelbase, car.nominal->power_kw}];
         if (!shared)
-            shared = std::make_shared<const Candidates>(geometry(track, p));
+            shared = std::make_shared<const Candidates>(geometry(track, *car.nominal));
         profile.candidates = shared;
         profile.step = track.ribbon(Road::circuit).length() / shared->front().size();
     }

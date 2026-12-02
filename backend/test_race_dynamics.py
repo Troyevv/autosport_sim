@@ -224,7 +224,7 @@ def test_stable_order_checkpoint_queue_and_sampling():
 def test_contacts_resolve_in_order_before_passing_the_leader():
     field = [vehicle(s=320, v=100), vehicle("f1-4", s=326, v=8)]
     b = run(field, 1, Command(automatic=False))
-    (hit,) = b["events"]
+    (hit,) = [event for event in b["events"] if event["kind"] == "contact"]
     assert hit["kind"] == "contact" and 0 < hit["time_s"] < 0.02
     rows = [b["rows"][v["entry"]][0] for v in field]
     assert rows[0][INDEX["speed_m_s"]] < 100 and rows[1][INDEX["speed_m_s"]] > 8
