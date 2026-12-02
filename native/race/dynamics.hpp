@@ -150,7 +150,7 @@ struct Wheel {
     double load, pressure, mu, fx, fy, lock, slip_power;
 };
 struct Reading {
-    double friction_brake_kw{};
+    double friction_brake_kw{}, launch_bound_n{}, escape_resistance_n{};
     double rpm{}, power{}, electric_kw{}, drag{}, lift{}, airflow{}, wake{}, ax{}, ay{};
     double throttle{}, brake{}, steer{}, drs{}, front_aero{}, shift{}, wheelspin{}, clutch = 1,
                                                                                     push_force{};

@@ -973,3 +973,29 @@ def test_retirement_mid_service_preserves_real_work_and_can_resume_after_deadlin
     assert original["fuel"] <= aborted["fuel"] < car["start"]["fuel"] + 25
     clone = Session.resume(saved(sim))
     assert clone.advance(300, sample_every=5) == sim.advance(300, sample_every=5)
+
+
+def test_cold_punctured_driven_axle_can_be_stranded_outside_but_limp_on_asphalt():
+    layout = "circuit-de-la-sarthe:24h"
+    car = inbound("wec-5", layout)
+    key = car["entry"]
+    cp = saved(Session(layout, [car], seed=27))
+    s = cp["native"]["states"][key]
+    # Mulsanne sector, cold and heavily worn tyres as observed during the 24 h run.
+    s.update(s=7760.33, d=19.46, v=0.0)
+    for t, w in zip(s["tyres"], (0.80, 0.88, 1.0, 0.98), strict=True):
+        t.update(surface=31.0, core=31.0, wear=w, grain=1.0, punctured=w == 1.0)
+    s["tyres"][3].update(flat=0.25, blister=0.42)
+    gravel = Session.resume(cp)
+    b = gravel.advance(1500, sample_every=10)
+    diag = one(b, "component-immobilised")
+    assert (
+        diag["measurements"]["available_force_n"] < diag["measurements"]["resistance_n"]
+    )
+    assert one(b, "retirement")["other"] == "tyre"
+    assert not state(gravel, key)["stop"]["jobs"]["box"]
+    s["d"] = 0.0
+    asphalt = Session.resume(cp)
+    asphalt.advance(1500, sample_every=0)
+    continued = state(asphalt, key)
+    assert not continued["retired"] and continued["distance"] > car["spec"]["length"]

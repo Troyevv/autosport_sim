@@ -19,6 +19,10 @@ double surface_factor(Surface material) {
         return .43;
     }
 }
+double rated_pressure(const Spec &p) {
+    double cold = p.kart ? 95. : 145.;
+    return cold + (cold + 101.325) * ((p.low_c + p.high_c) * .5 - 20) / 293.15;
+}
 void tyre_temperature(Tyre &t, const Spec &p, const Conditions &env, double work, double speed,
                       double h, bool on_track) {
     const double capacity = std::max(1500., 250. * p.warmup_kj / (p.high_c - p.low_c));
@@ -99,8 +103,7 @@ double tyre_mu(const Spec &p, const Tyre &t, double load, double pressure, doubl
                double speed) {
     double outside = std::max({0., p.low_c - t.surface, t.surface - p.high_c});
     double thermal = std::max(.46, 1 - .00017 * square(outside));
-    const double rated_hot = (p.kart ? 95. : 145.) + ((p.kart ? 95. : 145.) + 101.325) *
-                                                         ((p.low_c + p.high_c) * .5 - 20) / 293.15;
+    const double rated_hot = rated_pressure(p);
     double inflation = std::max(.68, 1 - .000040 * square(pressure - rated_hot));
     double ageing = 1 - .20 * t.wear - .25 * t.wear * t.wear * t.wear - .16 * t.degradation -
                     .13 * t.grain - .16 * t.blister - .13 * t.flat - .006 * std::min(t.cycles, 8);
@@ -293,6 +296,29 @@ void integrate(const Track &track, Vehicle &car, const Conditions &env, double w
     // external force and work only up to jogging speed, with the brake released.
     if (p.kart && input.push && v < 2.4 && input.brake < .02 && s.fuel > 0)
         r.push_force = std::min(.36 * p.driver_mass * gravity, 240. / std::max(.4, v));
+    if (s.mind.jam && s.parts[tyre_set].failed && v == 0. && s.lateral_v == 0. &&
+        input.throttle > 0. && input.brake == 0. && s.cursor.road == Road::circuit &&
+        frame.section.surface(s.d) == Surface::outside) {
+        // Can the driven axle ever pull this car out, even with ideal pressure,
+        // both wheels straight and the most favourable downhill direction?
+        // Front-axle hybrids cannot deploy below their homologated speed.
+        double bound = p.kart ? .36 * p.driver_mass * gravity : 0.;
+        bool cold = true;
+        for (size_t i : {2u, 3u}) {
+            auto tyre = s.tyres[i];
+            tyre.surface = std::max({tyre.surface, tyre.core, env.ambient, env.track_c});
+            cold &= tyre.surface < p.low_c; // hot tyres could recover as they cool
+            auto material = rear_section.surface(s.d + (i == 2 ? 1. : -1.) * p.width * .41);
+            double load = r.wheels[i].load;
+            bound += load * surface_factor(material) *
+                     tyre_mu(p, tyre, load, rated_pressure(p), env.water_mm, 0.);
+        }
+        if (cold) {
+            r.launch_bound_n = bound;
+            r.escape_resistance_n =
+                rolling - mass * normal_g * std::hypot(frame.grade, frame.section.crossfall);
+        }
+    }
     sum_x += r.push_force;
     r.clutch = input.clutch;
     double ax = (sum_x - aero.drag - rolling) / mass - direction * normal_g * frame.grade;

@@ -282,5 +282,13 @@ void update_parts(Vehicle &car, double travel, const Conditions &env, double tim
                       time, batch);
         }
     }
+    if (!s.retired && !s.contacted && s.v == 0. && r.launch_bound_n < r.escape_resistance_n) {
+        s.retired = true;
+        technical(car, tyre_set, "component-immobilised", "insufficient-traction", time, batch);
+        batch.events.back().measures["available_force_n"] = r.launch_bound_n;
+        batch.events.back().measures["resistance_n"] = r.escape_resistance_n;
+        batch.events.push_back(
+            {"retirement", car.spec.id, slots[tyre_set], time, 0, s.completed_laps});
+    }
 }
 } // namespace race
