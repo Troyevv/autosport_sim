@@ -3,7 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import date
-from math import isfinite
+from math import ceil, isfinite
 from threading import Lock
 from itertools import groupby
 from hashlib import sha256
@@ -21,6 +21,7 @@ from .service import (
 )
 from .layouts import VERSION, event_layout, load_layout
 from .vehicles import CORNERS, career_vehicle, compounds
+from .. import components
 from ..catalog import lineup_for
 from ..statistics.models import (
     ChannelBlock,
@@ -165,6 +166,8 @@ class Session:
         weekend_id=None,
         session_id=None,
         weekend_start_s=None,
+        pit_release=False,
+        release_delays=None,
     ):
         if kind not in {"test", "practice", "qualifying", "sprint", "race"}:
             raise ValueError("Unknown session kind")
@@ -176,7 +179,24 @@ class Session:
             tuple(row["spec"][k] for k in ("length", "width", "height"))
             for row in field
         ]
-        grid = layout.grid(len(field), envelopes)
+        if pit_release:
+            if release_delays:
+                field.sort(key=lambda car: release_delays.get(car["entry"], 0))
+            road = layout.track.ribbon(Road.pit)
+            spacing = max(length for length, _, _ in envelopes) + 1.8
+            pole = road.length - 2 * spacing
+            if pole - len(field) * spacing <= 0:
+                raise ValueError("Field exceeds pit exit staging capacity")
+            grid = [(pole - i * spacing, 0.0) for i in range(len(field))]
+            release_tick = 0
+            for row in field:
+                ready = ceil(50 * (release_delays or {}).get(row["entry"], 0))
+                release_tick = max(ready, release_tick)
+                row["start"].update(v=0.0, pit_release_tick=release_tick)
+                # Staged cars share an exit lane. Leave room for the preceding out-lap.
+                release_tick += 450
+        else:
+            grid = layout.grid(len(field), envelopes)
         for row, (s, d) in zip(field, grid, strict=True):
             saved = (tyre_sets or {}).get(row["tyre_set"])
             if saved is not None:
@@ -221,7 +241,7 @@ class Session:
         weather = deepcopy(
             weather_for(
                 seed,
-                kind,
+                "practice" if pit_release and kind == "test" else kind,
                 weather,
                 weekend_id,
                 weekend_start_s,
@@ -232,6 +252,18 @@ class Session:
             sporting_rules
             or bulletin(field[0]["series"], kind, layout, distance_laps, duration_s)
         )
+        if pit_release:
+            rules.update(sc=False, vsc=False)
+            if kind == "qualifying":
+                # Race control restores the remaining qualifying window on a red restart.
+                rules["suspend_clock"] = True
+            for car in field:
+                car["service"]["timed_qualifying"] = kind == "qualifying"
+                if "fitting_window" in car:
+                    start, end = car["fitting_window"]
+                    car["service"].update(
+                        fitting_start=50 * start, fitting_end=50 * end
+                    )
         self._lock = Lock()
         self._config = dict(
             layout_id=layout_id,
@@ -247,6 +279,8 @@ class Session:
             session_id=session_id,
             weekend_start_s=weekend_start_s,
             formation=formation,
+            pit_release=pit_release,
+            release_delays=release_delays,
             weather=weather,
             sporting_rules=rules,
         )
@@ -277,8 +311,9 @@ class Session:
         cls,
         state,
         event_id,
-        entries,
+        entries=None,
         *,
+        grid_id=None,
         options=None,
         previous_session=None,
         **conditions,
@@ -292,8 +327,64 @@ class Session:
             or not event["start"] <= state["date"] <= event["end"]
         ):
             raise ValueError("No circuit session on the career date for this event")
+        preparation = state.get("race_preparation", {}).get(event_id, {})
+        if conditions.get("kind") in {"race", "sprint"} and preparation:
+            grids = preparation["grids"]
+            kind = conditions["kind"]
+            default = (
+                {"f1": "SQ", "f2": "sprint", "f3": "sprint"}
+                if kind == "sprint"
+                else {"f1": "Q", "wec": "race", "f2": "Q1", "f3": "Q1"}
+            ).get(event["series"])
+            grid_id = grid_id or default
+            if (default and grid_id != default) or (
+                not default and grid_id not in {"R1", "R2", "R3", "A/B", "A/C", "B/C"}
+            ):
+                raise ValueError("Select the grid for this championship and race")
+            if grid_id not in grids or not grids[grid_id]:
+                raise ValueError("Select a published qualifying grid for this race")
+            order = grids[grid_id]
+            if entries is not None and set(entries) - set(order):
+                raise ValueError("Entry absent from qualifying grid")
+            if entries is None:
+                entries = [
+                    eid
+                    for eid in order
+                    if all(
+                        components.serviceable(state, serial)
+                        for serial in components.mounting(state, eid).values()
+                    )
+                ]
+                if not entries:
+                    raise ValueError(
+                        "No technically serviceable entries on the qualifying grid"
+                    )
+            else:
+                entries = [eid for eid in order if eid in entries]
+            if not previous_session and preparation.get("previous"):
+                previous_session = cls.resume(preparation["previous"])
+                conditions.setdefault("weekend_start_s", preparation["clock"])
+        if entries is None:
+            raise ValueError("Admission requires entries or a published grid")
         field = []
         for entry in entries:
+            opt = dict((options or {}).get(entry, {}))
+            prepared = preparation.get("entries", {}).get(entry)
+            if prepared:
+                locked = preparation.get("locked", {}).get(entry)
+                if locked and any(
+                    components.mounting(state, entry).get(k) != serial
+                    for k, serial in locked["mounted"].items()
+                    if k != "tyre"
+                ):
+                    raise ValueError("Parc ferme restricts component changes")
+                if locked and any(
+                    locked["setup"].get(k) != v for k, v in opt.get("setup", {}).items()
+                ):
+                    raise ValueError("Parc ferme restricts setup changes")
+                opt["setup"] = (
+                    locked["setup"] if locked else prepared["setup"]
+                ) | opt.get("setup", {})
             if world["entries"][entry]["championship"] != event["series"]:
                 raise ValueError("Entry is outside event series")
             field.append(
@@ -301,9 +392,22 @@ class Session:
                     state,
                     entry,
                     wet=conditions.get("water_mm", 0) > 0,
-                    **(options or {}).get(entry, {}),
+                    **{
+                        k: v
+                        for k, v in opt.items()
+                        if k not in {"allowed_spares", "fitting_window"}
+                    },
                 )
             )
+            if "fitting_window" in opt:
+                field[-1]["fitting_window"] = opt["fitting_window"]
+            if "allowed_spares" in opt:
+                field[-1]["spares"] = {
+                    k: v
+                    for k, v in field[-1]["spares"].items()
+                    if k in opt["allowed_spares"]
+                }
+            field[-1]["parc_ferme"] = entry in preparation.get("locked", {})
         if event["series"] == "wec" and conditions.get("kind") == "race":
             conditions.setdefault(
                 "duration_s", int(event["format"].removesuffix("h")) * 3600
@@ -349,6 +453,44 @@ class Session:
         conditions.setdefault(
             "weekend_start_s", days * 86400 + hours[kind] * 3600 + minute * 60
         )
+        if previous_session is not None and preparation:
+            previous = previous_session.checkpoint()
+            elapsed = (
+                conditions["weekend_start_s"]
+                - previous["config"]["weekend_start_s"]
+                - previous["native"]["tick"] * TICK_US / 1e6
+            )
+            if elapsed >= 0:
+                from math import exp
+
+                ambient = conditions.get("ambient", 22.0)
+                for car in field:
+                    last = previous["native"]["states"].get(car["entry"])
+                    handover = (
+                        preparation.get("entries", {})
+                        .get(car["entry"], {})
+                        .get("handover")
+                    )
+                    if handover and not last:
+                        last = handover
+                    parked = (
+                        conditions["weekend_start_s"] - handover["at_s"]
+                        if handover
+                        else elapsed
+                    )
+                    if last:
+                        car["start"]["energy"] = min(
+                            last["energy"], car["spec"]["battery_kj"]
+                        )
+                        car["start"]["coolant"] = ambient + (
+                            last["coolant"] - ambient
+                        ) * exp(-parked / 1200)
+                    for tyre_set in car["prior_sets"].values():
+                        for wheel in tyre_set["tyres"]:
+                            for channel, tau in (("surface", 240), ("core", 900)):
+                                wheel[channel] = ambient + (
+                                    wheel[channel] - ambient
+                                ) * exp(-parked / tau)
         session = cls(event_layout(event), field, **conditions)
         if previous_session is not None:
             with previous_session._lock:
@@ -423,7 +565,7 @@ class Session:
         with self._lock:
             return dict(
                 version=1,
-                physics_revision=7,
+                physics_revision=9,
                 config=deepcopy(self._config),
                 native=self._native.checkpoint(),
             )
@@ -438,6 +580,8 @@ class Session:
             5,
             6,
             7,
+            8,
+            9,
         }:
             raise ValueError("Unsupported race physics checkpoint")
         if (
@@ -460,7 +604,7 @@ class Session:
             context.entry,
             context.org,
             context.series,
-            context.regulation,
+            context.technical_regulation or context.regulation,
             context.layout,
             context.layout_version,
             context.session_kind,
@@ -476,6 +620,11 @@ class Session:
         ):
             raise ValueError("Telemetry context differs from frozen admission")
 
+        if (
+            context.technical_regulation
+            and context.regulation != self._config["sporting_rules"]["id"]
+        ):
+            raise ValueError("Sporting regulation differs from the session bulletin")
         crew = vehicle["service"]["drivers"]
         driver = crew[driver_index]["id"] if crew else None
         if (
@@ -674,7 +823,7 @@ class Session:
                 }
                 if case_event:
                     kind = "penalty"
-                if slot:
+                if slot or code == "setup-fitted":
                     kind = "technical-event"
                 elif code == "driver-change":
                     kind = "stint"
@@ -783,7 +932,7 @@ class Session:
                 data=dict(data, context=context),
             )
 
-    def channel_blocks(self, batch, contexts, *, period_ticks):
+    def channel_blocks(self, batch, contexts, *, period_ticks, time_unit_us=TICK_US):
         """Emit #35 blocks with frozen component ownership and dated supply rights."""
         if period_ticks < 1 or period_ticks != batch["period_ticks"]:
             raise ValueError("Positive recording period required")
@@ -800,11 +949,11 @@ class Session:
             for (driver_idx, set_idx), group in groupby(rows, identities):
                 ctx = self._driver_context(vehicle, context, driver_idx)
                 yield from self._blocks(
-                    vehicle, ctx, list(group), set_idx, period_ticks
+                    vehicle, ctx, list(group), set_idx, period_ticks, time_unit_us
                 )
 
     @staticmethod
-    def _blocks(vehicle, context, rows, set_idx, period_ticks):
+    def _blocks(vehicle, context, rows, set_idx, period_ticks, time_unit_us):
         for index, col in enumerate(CHANNELS[1:], 1):
             slot, name, unit = channel_identity(col)
             if slot == "transmission" and vehicle["spec"]["kart"]:
@@ -836,8 +985,8 @@ class Session:
                     context=ctx,
                     channel=name,
                     unit=unit,
-                    first_us=int(chunk[0][0]) * TICK_US,
-                    period_us=period_ticks * TICK_US,
+                    first_us=int(chunk[0][0]) * time_unit_us,
+                    period_us=period_ticks * time_unit_us,
                     values=[row[index] for row in chunk],
                 )
 

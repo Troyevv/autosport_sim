@@ -85,6 +85,9 @@ void init_service(Vehicle &car, const Conditions &env) {
 void apply_condition(Vehicle &car) {
     auto &p = car.spec;
     const auto &base = *car.nominal;
+    p.wing = car.state.fitted_wing ? car.state.fitted_wing : base.wing;
+    p.cooling = car.state.fitted_cooling ? car.state.fitted_cooling : base.cooling;
+    p.bias = car.state.fitted_bias ? car.state.fitted_bias : base.bias;
     std::array<double, slot_count> integrity;
     for (int i = 0; i < slot_count; ++i) {
         const auto &part = car.state.parts[i];

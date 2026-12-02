@@ -72,6 +72,9 @@ struct SportingState {
     // Last unbroken, legal passage through each 10 m timing interval:
     // start, end, entry speed, water depth, tyre-set index, lap epoch.
     std::map<int, std::array<double, 6>> clean_times;
+    // Timed-session driver notes, indexed by 50 m transponder interval.
+    // Zero denotes an interval without a reported unforced excursion.
+    std::vector<double> corner_entry_speeds;
     std::int64_t timing_gate{-1};
     double gate_time{}, gate_speed{}, gate_water{}, departure_speed{}, departure_water{};
     bool excursion_compromised{}, forced_excursion{};

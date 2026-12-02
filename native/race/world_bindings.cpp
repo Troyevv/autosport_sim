@@ -103,6 +103,7 @@ py::dict sporting_state(const SportingState &s) {
     for (const auto &[gate, sample] : s.clean_times)
         clean.append(py::make_tuple(gate, sample));
     d["clean_times"] = clean;
+    d["corner_entry_speeds"] = s.corner_entry_speeds;
     d["service_kind"] = int(s.service_kind);
     return d;
 }
@@ -117,6 +118,8 @@ SportingState load_sport(const py::dict &d, int version) {
                 throw std::invalid_argument("duplicate clean timing interval");
         }
     }
+    if (version >= 8)
+        get(d, "corner_entry_speeds", s.corner_entry_speeds);
     get_enum(d, "service_kind", s.service_kind, 6);
     return s;
 }

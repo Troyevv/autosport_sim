@@ -38,7 +38,9 @@ struct Fit {
 struct ServiceRequest {
     bool box{}, repair{};
     std::string tyres, driver;
-    double fuel{};
+    double fuel{}, wing{}, bias{};
+    bool garage{};
+    double cooling{};
 };
 struct Tyre {
     double surface{}, core{}, wear{}, degradation{}, grain{}, blister{}, flat{};
@@ -59,9 +61,10 @@ struct ServiceConfig {
     std::vector<Compound> sets;
     double bay{}, offset{}, limit{}, tank{}, fuel_rate{}, wheel_time{}, handover{};
     double skill{}, precision{}, cohesion{}, fatigue{};
-    bool allowed{}, serial_fuel{};
+    int fitting_start{}, fitting_end{};
+    bool allowed{}, serial_fuel{}, setup_work{}, garage_access{}, timed_qualifying{}, practice_traffic{};
 };
-enum class Phase { track, requested, inbound, working, release, outbound, stranded };
+enum class Phase { track, requested, inbound, working, release, outbound, stranded, garage };
 struct Stop {
     Phase phase{};
     ServiceRequest jobs;
@@ -108,6 +111,8 @@ struct Conditions {
 struct Start {
     double s, d, v, fuel, energy, heading;
     std::array<Tyre, 4> tyres;
+    int pit_release_tick = -1;
+    double coolant = -273.15;
 };
 struct Control {
     bool automatic = true;
@@ -129,6 +134,7 @@ struct Order {
 };
 struct State {
     SportingState sport;
+    double fitted_wing{}, fitted_bias{}, fitted_cooling{};
     Cursor cursor;
     double d{}, v{}, lateral_v{}, heading{}, fuel{}, energy{}, coolant{}, ax{}, ay{}, shift_left{};
     double used_kj{}, recovered_kj{}, distance{}, last_gate = -1;

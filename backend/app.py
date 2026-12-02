@@ -371,6 +371,14 @@ def programme_desk(cid: str):
         return projection(state, lineup_for(state))
 
 
+@app.get("/api/careers/{cid}/race-preparation/{event}")
+def preparation_desk(cid: str, event: str):
+    from .race.preparation import view
+
+    with storage.transaction() as db:
+        return view(storage.checkpoint(db, cid), event)
+
+
 @app.get("/api/careers/{cid}/council")
 def council_desk(cid: str):
     from .council import projection

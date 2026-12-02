@@ -88,9 +88,16 @@ class Command(Strict):
     brand_palette: branding.BrandPalette | None = None
     staff: dict | None = None
     finance: dict | None = None
+    practice: dict | None = None
 
     @model_validator(mode="after")
     def check_action_payload(self):
+        if self.action.startswith("practice-") or self.practice is not None:
+            from .race.preparation import ORDERS as practice_orders
+
+            if self.action not in practice_orders or self.practice is None:
+                raise ValueError("Неверные параметры программы заездов.")
+            practice_orders[self.action].model_validate(self.practice)
         if (self.action == "organization-uniform") != (self.uniform is not None):
             raise ValueError("Неверные параметры экипировки.")
         if (self.action == "organization-palette") != (self.brand_palette is not None):
@@ -160,6 +167,8 @@ class Command(Strict):
         return self
 
     def payload(self):
+        if self.practice is not None:
+            return self.practice
         if self.uniform is not None:
             return self.uniform.model_dump()
         if self.brand_palette is not None:
@@ -418,6 +427,23 @@ def command_applied(db, cid, command, stored_args, revision):
 
 
 def execute(cid, command):
+    if command.action != "practice-run":
+        return _execute(cid, command)
+    from .statistics.telemetry import get_policy
+    from .race.recording import Recorder
+
+    with storage.transaction() as db:
+        policy = get_policy(db, cid)
+    if not policy:
+        return _execute(cid, command)
+    recorder = Recorder(policy)
+    try:
+        return _execute(cid, command, recorder)
+    finally:
+        recorder.spool.close()
+
+
+def _execute(cid, command, recorder=None):
     args = command.payload()
     stored_args = storage.dump(args) if args is not None else None
     with storage.transaction() as db:
@@ -434,7 +460,9 @@ def execute(cid, command):
     prior_events = len(state.get("development", {}).get("history", []))
     prior_reports = set(state["research"]["reports"])
     previous = statistics_personnel.mutable_state(state)
-    domain.apply(state, base_catalog(state), command.action, args)
+    session_facts = domain.apply(
+        state, base_catalog(state), command.action, args, recorder=recorder
+    )
 
     with storage.transaction(True) as db:
         row = db.execute(
@@ -446,6 +474,14 @@ def execute(cid, command):
             return project(db, cid, storage.checkpoint(db, cid))
         from .manufacturer.history import write_fact as maker_fact
 
+        if recorder:
+            recorder.commit(db, cid)
+        if session_facts:
+            from .statistics.facts import record
+            from .statistics.models import Batch
+
+            for i in range(0, len(session_facts), 512):
+                record(db, cid, Batch(facts=session_facts[i : i + 512]))
         for event in state["manufacturer"]["events"][prior_maker:]:
             maker_fact(db, cid, state, lineup_for(state), event)
         for event in state.get("programme", {}).get("decisions", [])[prior_programme:]:

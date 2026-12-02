@@ -368,6 +368,8 @@ def receipts(db, cid):
                 if item["action"].startswith("maker-")
                 else "programme"
                 if item["action"].startswith("programme-")
+                else "practice"
+                if item["action"].startswith("practice-")
                 else "council"
                 if item["action"].startswith("council-")
                 else "production"
