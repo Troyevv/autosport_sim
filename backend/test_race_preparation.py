@@ -82,8 +82,8 @@ def test_meeting_real_stops_replay_timing_and_sealed_grid(career):
         assert row["jobs"][0]["status"] == "fitting"
         assert row["reports"][0]["hypothesis"] == row["jobs"][0]["setup"]
         assert any(
-            l["clean"] and l["setup"] == row["jobs"][0]["setup"]
-            for l in row["reports"][0]["laps"]
+            lap["clean"] and lap["setup"] == row["jobs"][0]["setup"]
+            for lap in row["reports"][0]["laps"]
         )
         if row["reports"][0]["decision"] == "worse":
             assert row["jobs"][-1]["status"] == "rollback" and row["setup"]["wing"] == 1
@@ -134,11 +134,17 @@ def test_wet_abstention_component_identity_and_measured_residual():
         seconds=95.0,
         session="A",
         lift_area=2.0,
+        bands={"lift_area": {"7": 2.0}},
         setup={"wing": 1.0},
         manifest={"floor": "serial-a"},
     )
     b = dict(
-        a, seconds=94.5, session="B", lift_area=2.5, manifest={"floor": "serial-b"}
+        a,
+        seconds=94.5,
+        session="B",
+        lift_area=2.5,
+        bands={"lift_area": {"7": 2.5}},
+        manifest={"floor": "serial-b"},
     )
     pair = dict(
         report="tunnel-1",
@@ -198,3 +204,172 @@ def test_native_forbids_setup_order_in_qualifying():
     )
     with pytest.raises(ValueError):
         s.schedule([(0, "f1-1", Command(service=PitRequest(wing=1.08)))])
+
+
+@pytest.mark.parametrize(
+    ("axis", "metric", "methods"),
+    [
+        ("rear-wing", "lift_area_m2", ("cfd", "tunnel")),
+        ("engine", "power_kw", ("bench",)),
+    ],
+)
+def test_physical_candidate_uses_existing_lab_reports_and_stock(
+    career, axis, metric, methods
+):
+    from .components.registry import register_instance, register_revision
+    from .race import practice_engineering as engineers
+
+    _, state, world, event = career
+    eid = "f1-4"
+    entry = world["entries"][eid]
+    before = components.mounting(state, eid)[axis]
+    drawing = components.spec(state, before)
+    parameters = dict(drawing["parameters"])
+    parameters[metric] *= 1.2
+    mechanic = components.specialists(state, world, entry)["chief-mechanic"]
+    spec = register_revision(
+        state,
+        parent=drawing["id"],
+        version=9,
+        title="Испытательное крыло",
+        parameters=parameters,
+        life_m=drawing["life_m"],
+        visual=None,
+        author=mechanic,
+        reference="paired-drawing",
+        refinement=True,
+    )
+    state["components"]["admissions"].setdefault(drawing["regulation"], []).append(spec)
+    register_instance(
+        state,
+        instance="accepted-candidate",
+        version=spec,
+        org=entry["org"],
+        reference="factory-acceptance",
+    )
+    from .development.physics import measure
+
+    assembly = {
+        k: components.spec(state, serial)["id"]
+        for k, serial in components.mounting(state, eid).items()
+    }
+    for method in methods:
+        key = f"{method}-measurement"
+        project = state["development"]["projects"][key] = dict(
+            id=key,
+            axis=axis,
+            org=entry["org"],
+            method=method,
+            baseline=drawing["id"],
+            candidate=spec,
+            assembly=assembly,
+            entry=eid,
+            commissioned=state["date"],
+            status="complete",
+        )
+        project["report"] = measure(state, project, 82)
+    w = preparation.prepare(state, world, event, "manual", entries=[eid])
+    r = w["entries"][eid]
+    assert len(r["brief"]["lab"]) == len(methods)
+    preparation.decide(
+        state,
+        w,
+        preparation.Decision(
+            event=MONZA, entry=eid, priority="development", decision="approve"
+        ),
+    )
+    preparation.run_session(state, world, w, 3600)
+    assert w["history"][0]["stage"]["variant"] == "a"
+    assert components.mounting(state, eid)[axis] == before
+    facts = preparation.run_session(state, world, w, 3600)
+    assert {f.data.method for f in facts if f.data.kind == "track-comparison"} == set(
+        methods
+    )
+    assert components.mounting(state, eid)[axis] == "accepted-candidate"
+    assert components.condition(state, "accepted-candidate")["distance_m"] > 0
+    assert r["jobs"][0]["mechanic"] == mechanic and r["jobs"][0]["seconds"] > 0
+    assert {o["method"] for o in r["correlations"]} == set(methods)
+    assert all("residual" in o for o in r["correlations"])
+    assert not engineers.lab_pairs(state, world, entry)
+
+
+def test_rain_interrupts_real_test_and_preserves_crew_preferences(career, monkeypatch):
+    from .race import session as engine
+
+    _, state, world, _ = career
+    event = next(e for e in world["events"] if e["id"] == "wec-prologue")
+    state["date"] = event["start"]
+    eid = "wec-10"
+    w = preparation.prepare(state, world, event, "auto", entries=[eid])
+    r = w["entries"][eid]
+    assert len(r["brief"]["crew"]) == 3
+    assert len({d["preference"] for d in r["brief"]["crew"].values()}) > 1
+    original = engine.Session.for_event.__func__
+
+    def wet(cls, *args, **kwargs):
+        return original(
+            cls,
+            *args,
+            **kwargs,
+            water_mm=3.0,
+            weather=dict(
+                fronts=[
+                    dict(
+                        start_s=0.0,
+                        end_s=3600.0,
+                        centre=0.5,
+                        radius=0.8,
+                        drift_m_s=0.0,
+                        rain_mm_h=24.0,
+                    )
+                ]
+            ),
+        )
+
+    monkeypatch.setattr(engine.Session, "for_event", classmethod(wet))
+    preparation.run_session(state, world, w, 14400)
+    assert any(lap["wet"] for lap in r["reports"][0]["laps"])
+    assert not r["jobs"]
+    assert r["reports"][0]["decision"] in {
+        "rain-interrupted",
+        "time-limit",
+        "no-clean-lap",
+    }
+
+
+def test_career_receipt_archive_and_own_team_projection(career):
+    from .statistics import telemetry
+    from .statistics.models import RecordingPolicy
+
+    cid, state, world, event = career
+    with storage.transaction(True) as db:
+        storage.store(db, cid, state)
+        telemetry.configure(db, cid, RecordingPolicy(period_us=1000000, archive_days=2))
+
+    def command(action, rev, key, **payload):
+        return service.Command(
+            command_id=key,
+            revision=rev,
+            action=action,
+            practice=dict(event=event["id"], **payload),
+        )
+
+    service.execute(cid, command("practice-briefing", 0, "meeting", mode="auto"))
+    step = command("practice-run", 1, "first-five", seconds=5)
+    service.execute(cid, step)
+    service.execute(cid, step)
+    with storage.transaction() as db:
+        restored = storage.checkpoint(db, cid)
+        w = restored["race_preparation"][event["id"]]
+        assert restored["revision"] == 2 and w["active"]["tick"] == 250
+        assert storage.receipts(db, cid)[-1]["practice"] == step.practice
+        channels = telemetry.read(
+            db,
+            cid,
+            session=w["active"]["id"],
+            car=world["entries"]["f1-4"]["car"],
+            channel="speed_m_s",
+            start_us=0,
+            end_us=6000000,
+        )
+        assert len(channels["blocks"][0]["values"]) == 5

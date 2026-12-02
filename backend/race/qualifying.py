@@ -18,6 +18,8 @@ def schedule(event):
         "f4-gb": [40, 40],
         "f4-es": [40],
     }[series]
+    if event["kind"] == "invitational":
+        practice = practice[:1]
     stages = [
         stage(f"FP{i}", minutes, kind="practice")
         for i, minutes in enumerate(practice, 1)
@@ -37,7 +39,11 @@ def schedule(event):
         for category in ("LMGT3", "Hypercar"):
             grid = category
             phases = (
-                [("Q", 30, 15), ("H1", 20, 10), ("H2", 15, 0)]
+                [
+                    ("Q", 30, 12 if category == "LMGT3" else 15),
+                    ("H1", 20, 8 if category == "LMGT3" else 10),
+                    ("H2", 15, 0),
+                ]
                 if le_mans
                 else [("Q", 12, 10), ("Hyperpole", 10, 0)]
             )
@@ -51,15 +57,22 @@ def schedule(event):
                         advance=take,
                     )
                 )
-    elif series == "freca" or (
-        series in {"f2", "f3"} and event["track_id"] == "circuit-de-monaco"
+    elif (
+        (series == "dtm" and event.get("track_id") == "norisring")
+        or (series == "f4-it" and event.get("format") in {"groups", "final"})
+        or series == "freca"
+        or (series in {"f2", "f3"} and event["track_id"] == "circuit-de-monaco")
     ):
-        for i in range(2 if series == "freca" else 1):
+        for i in range(2 if series in {"freca", "dtm", "f4-it"} else 1):
             for group in range(2):
                 stages.append(
                     stage(
                         f"Q{i + 1}-{'AB'[group]}",
-                        15 if series == "freca" else 16,
+                        15
+                        if series in {"freca", "f4-it"}
+                        else 20
+                        if series == "dtm"
+                        else 16,
                         grid=f"Q{i + 1}",
                         group=group,
                     )
@@ -75,6 +88,10 @@ def schedule(event):
         }[series]
         for i, limit in enumerate(minutes, 1):
             stages.append(stage(f"Q{i}", limit, grid=f"Q{i}"))
+    for heat in stages:
+        heat["format"] = event.get("format") or event["kind"]
+        heat["series"] = series
+        heat["track"] = event.get("track_id")
     return stages
 
 
@@ -92,14 +109,23 @@ def stage(
     )
 
 
-def admitted(stage, entries, previous):
+def admitted(stage, entries, previous, *, practice_order=()):
     ids = sorted(
         e
         for e, row in entries.items()
         if not stage["category"] or row["category"] == stage["category"]
     )
     if stage["group"] is not None:
-        return ids[stage["group"] :: 2]
+        if stage.get("series") in {"f2", "f3"}:
+            # Monaco's two groups separate odd and even competition numbers.
+            return [
+                eid
+                for eid in ids
+                if int(entries[eid]["number"]) % 2 == (1 - stage["group"])
+            ]
+        ranked = [eid for eid in practice_order if eid in ids]
+        ranked.extend(eid for eid in ids if eid not in ranked)
+        return ranked[stage["group"] :: 2]
     if (
         previous
         and previous["stage"]["advance"]
@@ -151,6 +177,41 @@ def grids(series, history):
         result["sprint" if series != "f4-gb" else "R2"] = (
             grid[:reverse][::-1] + grid[reverse:]
         )
+
+    def second_times(rows):
+        return [
+            r["entry"] for r in classify({r["entry"]: r["times"][1:2] for r in rows})
+        ]
+
+    if "Q1" in grids:
+        first = result["Q1"]
+        if series == "f4-gb":
+            result.update(R1=second_times(grids["Q1"]), R3=first)
+            if history[-1]["stage"].get("format") == "invitational":
+                result["R2"] = first
+                del result["R3"]
+        elif series == "f4-es":
+            result.update(R1=first, R2=second_times(grids["Q1"]))
+            if "Q2" in grids:
+                result["R3"] = result["Q2"]
+        elif series == "f4-it" and "Q2" in grids:
+            paired = {}
+            for q in ("Q1", "Q2"):
+                for r in grids[q]:
+                    paired.setdefault(r["entry"], []).extend(r["times"])
+            ranked = classify(paired)
+            if history[-1]["stage"].get("format") in {"groups", "final"}:
+                seeded = [r["entry"] for r in ranked]
+                for label, excluded in (("B/C", 0), ("A/B", 2), ("A/C", 1)):
+                    result[label] = [
+                        eid for i, eid in enumerate(seeded) if i % 3 != excluded
+                    ]
+            else:
+                result.update(R1=first, R2=result["Q2"], R3=second_times(ranked))
+        elif series in {"dtm", "freca"}:
+            result["R1"] = first
+            if "Q2" in grids:
+                result["R2"] = result["Q2"]
     if series == "wec":
         result["race"] = result.get("Hypercar", []) + result.get("LMGT3", [])
     return result

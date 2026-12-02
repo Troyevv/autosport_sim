@@ -282,7 +282,8 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
         s.fuel = start.fuel;
         s.energy = start.energy;
         s.tyres = start.tyres;
-        s.coolant = env_.ambient + 45;
+        s.coolant = start.coolant == -273.15 ? env_.ambient + 45 : start.coolant;
+        require(in(s.coolant, -100, 2000), "invalid coolant temperature");
         s.split_times.assign(env_.sectors.size(), -1.);
         s.detection_time.assign(env_.zones.size(), -10.);
         s.eligible.assign(env_.zones.size(), 0);

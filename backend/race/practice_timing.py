@@ -9,6 +9,11 @@ from .practice_engineering import feedback
 # perfect racing line or future weather forcing is admitted to engineering analysis.
 SENSORS = (
     "tick",
+    "distance_m",
+    "fl_wear",
+    "fr_wear",
+    "rl_wear",
+    "rr_wear",
     "speed_m_s",
     "steer_rad",
     "ay_m_s2",
@@ -16,6 +21,7 @@ SENSORS = (
     "brake",
     "fuel_kg",
     "combustion_kw",
+    "rpm",
     "fl_surface_c",
     "fr_surface_c",
     "rl_surface_c",
@@ -59,7 +65,20 @@ def observation(samples, event, car, session, brief, setup, disrupted):
     power = [r["combustion_kw"] for r in clear if r["throttle"] > 0.96]
     driver = car["drivers"][int(last["driver_index"])]
     tyres = car["sets"][int(last["set_index"])]
+    bins = {"lift_area": {}, "power": {}}
+    for r in clear:
+        speed_band = str(int(r["speed_m_s"] // 5))
+        bins["lift_area"].setdefault(speed_band, []).append(
+            r["downforce_n"] / (0.5 * 1.225 * r["speed_m_s"] ** 2)
+        )
+        if r["throttle"] > 0.96:
+            rpm_band = str(int(r["rpm"] // 500))
+            bins["power"].setdefault(rpm_band, []).append(r["combustion_kw"])
     report = dict(
+        bands={
+            channel: {band: mean(values) for band, values in groups.items()}
+            for channel, groups in bins.items()
+        },
         session=session,
         lap=event["lap"],
         seconds=event["elapsed_s"],
@@ -79,6 +98,16 @@ def observation(samples, event, car, session, brief, setup, disrupted):
         water=max(r["water_mm"] for r in selected),
         asphalt=mean(r["asphalt_c"] for r in selected),
         fuel=mean(r["fuel_kg"] for r in selected),
+        tyre_wear_per_km=1000
+        * mean(
+            last[k] - selected[0][k]
+            for k in ("fl_wear", "fr_wear", "rl_wear", "rr_wear")
+        )
+        / max(1.0, last["distance_m"] - selected[0]["distance_m"]),
+        surface_c=mean(
+            last[k]
+            for k in ("fl_surface_c", "fr_surface_c", "rl_surface_c", "rr_surface_c")
+        ),
         fuel_used=max(0.0, selected[0]["fuel_kg"] - last["fuel_kg"]),
         steering=mean(abs(r["steer_rad"]) for r in corners),
         temp_split=mean(

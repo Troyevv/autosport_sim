@@ -236,7 +236,7 @@ class Session:
         weather = deepcopy(
             weather_for(
                 seed,
-                kind,
+                "practice" if pit_release and kind == "test" else kind,
                 weather,
                 weekend_id,
                 weekend_start_s,
@@ -247,6 +247,10 @@ class Session:
             sporting_rules
             or bulletin(field[0]["series"], kind, layout, distance_laps, duration_s)
         )
+        if pit_release:
+            rules.update(sc=False, vsc=False)
+            for car in field:
+                car["service"]["timed_qualifying"] = kind == "qualifying"
         self._lock = Lock()
         self._config = dict(
             layout_id=layout_id,
@@ -294,8 +298,9 @@ class Session:
         cls,
         state,
         event_id,
-        entries,
+        entries=None,
         *,
+        grid_id=None,
         options=None,
         previous_session=None,
         **conditions,
@@ -310,6 +315,26 @@ class Session:
         ):
             raise ValueError("No circuit session on the career date for this event")
         preparation = state.get("race_preparation", {}).get(event_id, {})
+        if conditions.get("kind") in {"race", "sprint"} and preparation.get("grids"):
+            grids = preparation["grids"]
+            if grid_id is None:
+                if conditions["kind"] == "sprint":
+                    grid_id = "SQ" if event["series"] == "f1" else "sprint"
+                else:
+                    grid_id = {"f1": "Q", "wec": "race", "f2": "Q1", "f3": "Q1"}.get(
+                        event["series"]
+                    )
+            if grid_id not in grids or not grids[grid_id]:
+                raise ValueError("Select a published qualifying grid for this race")
+            order = grids[grid_id]
+            if entries is not None and set(entries) - set(order):
+                raise ValueError("Entry absent from qualifying grid")
+            entries = [eid for eid in order if entries is None or eid in entries]
+            if not previous_session and preparation.get("previous"):
+                previous_session = cls.resume(preparation["previous"])
+                conditions.setdefault("weekend_start_s", preparation["clock"])
+        if entries is None:
+            raise ValueError("Admission requires entries or a published grid")
         field = []
         for entry in entries:
             opt = dict((options or {}).get(entry, {}))
@@ -383,6 +408,32 @@ class Session:
         conditions.setdefault(
             "weekend_start_s", days * 86400 + hours[kind] * 3600 + minute * 60
         )
+        if previous_session is not None and preparation:
+            previous = previous_session.checkpoint()
+            elapsed = (
+                conditions["weekend_start_s"]
+                - previous["config"]["weekend_start_s"]
+                - previous["native"]["tick"] * TICK_US / 1e6
+            )
+            if elapsed >= 0:
+                from math import exp
+
+                ambient = conditions.get("ambient", 22.0)
+                for car in field:
+                    last = previous["native"]["states"].get(car["entry"])
+                    if last:
+                        car["start"]["energy"] = min(
+                            last["energy"], car["spec"]["battery_kj"]
+                        )
+                        car["start"]["coolant"] = ambient + (
+                            last["coolant"] - ambient
+                        ) * exp(-elapsed / 1200)
+                    for tyre_set in car["prior_sets"].values():
+                        for wheel in tyre_set["tyres"]:
+                            for channel, tau in (("surface", 240), ("core", 900)):
+                                wheel[channel] = ambient + (
+                                    wheel[channel] - ambient
+                                ) * exp(-elapsed / tau)
         session = cls(event_layout(event), field, **conditions)
         if previous_session is not None:
             with previous_session._lock:

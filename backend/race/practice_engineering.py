@@ -1,7 +1,7 @@
 """The engineers' notebook. Inputs are signed observations, staff profiles and public timing."""
 
 from math import sqrt
-from statistics import mean
+from statistics import mean, pstdev
 from hashlib import sha256
 
 from .. import components, personal_engineering, personnel, teamwork
@@ -54,6 +54,19 @@ def lab_pairs(state, world, entry):
     return sorted(pairs, key=lambda pair: pair["report"])
 
 
+def driver_grade(person, world):
+    if grade := person.get("credentials", {}).get("fia_grade"):
+        return grade
+    # Opening fictional LMGT3 crews reserve one Bronze and one Silver seat.
+    # Derive the opening grade by person identity, never by their current appointment.
+    for original in world["entries"].values():
+        if original["category"] == "LMGT3" and person["id"] in original["crew"]:
+            return ("bronze", "silver", "gold")[
+                min(2, original["crew"].index(person["id"]))
+            ]
+    return None
+
+
 def minutes(state, world, entry, duty, track, prior, rivals):
     org, day = entry["org"], state["date"]
     engineer = duty["engineer"]
@@ -88,6 +101,7 @@ def minutes(state, world, entry, duty, track, prior, rivals):
             else {}
         )
         drivers[pid] = dict(
+            grade=driver_grade(person, world),
             preference=person.get("preferences", {}).get("Баланс", 50),
             response=person.get("preferences", {}).get("Отклик на поворот", 50),
             quality=interaction.get("quality", 0),
@@ -116,9 +130,27 @@ def minutes(state, world, entry, duty, track, prior, rivals):
             view, reason = "adaptation", "нет измерений этой машины на конфигурации"
         elif pairs and role in {"aero", "performance", "chief-engineer", "analyst"}:
             view, reason = "development", "есть парное измерение и доступная деталь"
+        if (
+            role == "strategist"
+            and track.get("forecast")
+            and track["forecast"]["rain_low_mm_h"] > 1.0
+        ):
+            view, reason = (
+                "adaptation",
+                "проверить прогрев на мокром покрытии до короткой серии",
+            )
         weight = competence + person.get("ambition", 50) // 5 - person["fatigue"] // 2
         opinions.append(
-            dict(person=pid, role=role, priority=view, reason=reason, weight=weight)
+            dict(
+                person=pid,
+                role=role,
+                priority=view,
+                reason=reason,
+                weight=weight,
+                confidence=competence,
+                specialization=person["specialization"],
+                fatigue=person["fatigue"],
+            )
         )
     for pid, profile in drivers.items():
         opinions.append(
@@ -183,21 +215,36 @@ def minutes(state, world, entry, duty, track, prior, rivals):
     )
 
 
-def programme(brief, priority):
-    if priority == "development" and not brief["lab"]:
+GOALS = {
+    "pace": "qualifying-pace",
+    "points": "fuel-consumption",
+    "resource": "long-run",
+    "development": "component-ab",
+    "adaptation": "driver-adaptation",
+    "rival": "qualifying-pace",
+}
+
+
+def programme(brief, priority, goal=None):
+    goal = goal or GOALS[priority]
+    if goal == "component-ab" and not brief["lab"]:
         raise ValueError(
             "Для программы A/B требуются отчёт и допущенная запасная версия."
         )
     tank = CLASSES[brief["category"]].tank_kg
     return dict(
         priority=priority,
-        laps=TARGET_LAPS[priority],
+        goal=goal,
+        laps=max(
+            TARGET_LAPS[priority],
+            3 if goal in {"tyre-evaluation", "long-run", "fuel-consumption"} else 1,
+        ),
         minutes=35 if priority in {"resource", "points", "development"} else 25,
         fuel_kg=round(tank * (0.68 if priority in {"points", "resource"} else 0.38), 3),
         engineer=brief["engineer"],
         mechanic=brief["mechanic"],
         tyre_sets=brief["stock"]["tyres"],
-        pair=brief["lab"][0] if priority == "development" else None,
+        pair=brief["lab"][0] if goal == "component-ab" else None,
     )
 
 
@@ -207,7 +254,9 @@ def feedback(brief, driver, sample):
     observed = max(
         -1.0, min(1.0, sample["temp_split"] / 24 + sample["steering"] - 0.12)
     )
-    preferred = (pilot["preference"] - 50) / 100
+    preferred = (pilot["preference"] - 50) / 100 + (pilot["response"] - 50) * sample[
+        "steering"
+    ] / 100
     return dict(
         driver=driver,
         balance=round(preferred - observed, 4),
@@ -282,9 +331,22 @@ def correlate(pair, a, b):
         or not b[metric]
     ):
         return result
-    delta = b[metric] - a[metric]
+    if any(
+        a["manifest"].get(k) != serial
+        for k, serial in b["manifest"].items()
+        if k not in {pair["axis"], "tyre"}
+    ):
+        return result
+    a_bands, b_bands = a["bands"][metric], b["bands"][metric]
+    common = sorted(a_bands.keys() & b_bands.keys())
+    if not common:
+        return result
+    differences = [b_bands[k] - a_bands[k] for k in common]
+    delta = mean(differences)
     uncertainty = sqrt(
-        pair["uncertainty"] ** 2 + (0.025 * (abs(b[metric]) + abs(a[metric]))) ** 2
+        pstdev(differences) ** 2
+        + pair["uncertainty"] ** 2
+        + (0.025 * (abs(b[metric]) + abs(a[metric]))) ** 2
     )
     return dict(
         result,

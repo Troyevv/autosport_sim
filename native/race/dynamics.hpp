@@ -60,7 +60,7 @@ struct ServiceConfig {
     std::vector<Compound> sets;
     double bay{}, offset{}, limit{}, tank{}, fuel_rate{}, wheel_time{}, handover{};
     double skill{}, precision{}, cohesion{}, fatigue{};
-    bool allowed{}, serial_fuel{}, setup_work{}, garage_access{};
+    bool allowed{}, serial_fuel{}, setup_work{}, garage_access{}, timed_qualifying{};
 };
 enum class Phase { track, requested, inbound, working, release, outbound, stranded, garage };
 struct Stop {
@@ -110,6 +110,7 @@ struct Start {
     double s, d, v, fuel, energy, heading;
     std::array<Tyre, 4> tyres;
     int pit_release_tick = -1;
+    double coolant = -273.15;
 };
 struct Control {
     bool automatic = true;

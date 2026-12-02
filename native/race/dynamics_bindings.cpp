@@ -338,6 +338,7 @@ ServiceConfig service(const py::dict &row) {
     READ(allowed);
     READ(serial_fuel);
     if (data.contains("garage_access")) READ(garage_access);
+    if (data.contains("timed_qualifying")) READ(timed_qualifying);
     if (data.contains("setup_work")) READ(setup_work);
     auto fitted = data["fitted"].cast<py::dict>();
     for (int i = 0; i < slot_count; ++i) {
@@ -594,7 +595,10 @@ void bind_dynamics(py::module_ &m) {
                                           Start{number(start["s"]), number(start["d"]),
                                                 number(start["v"]), number(start["fuel"]),
                                                 number(start["energy"]), number(start["heading"]),
-                                                tyres(start), start.contains("pit_release_tick") ? start["pit_release_tick"].cast<int>() : -1});
+                                                tyres(start),
+                                                start.contains("pit_release_tick")
+                                                    ? start["pit_release_tick"].cast<int>() : -1,
+                                                start.contains("coolant") ? number(start["coolant"]) : -273.15});
                  }
                  py::gil_scoped_release release;
                  return std::make_unique<Dynamics>(track, std::move(env), std::move(entries));

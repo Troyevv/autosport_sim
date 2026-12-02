@@ -225,6 +225,11 @@ Intent decide(const Vehicle &c, const Scene &scene, double base, double bend, Cl
         return {Tactic::launch, c.grid_offset};
     if (r && -r->ds < 12 + .35 * s.v && r->speed > s.v + 1 && (r->lapping || r->different_class))
         return {Tactic::yield, s.d, r};
+    if (c.spec.service.timed_qualifying && s.last_gate < 0) {
+        if (r && r->ds > -35 && r->speed > s.v + 2)
+            return {Tactic::yield, s.d, r};
+        return {Tactic::pursue, base, f};
+    }
     if (scene.target && !scene.target->crossing) {
         auto &v = *scene.target;
         if (v.ds < 0)
@@ -557,6 +562,13 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
         m.lane = s.d;
     m.blend = solo ? 0 : 1;
     m.speed_limit = 150;
+    if (car.spec.service.timed_qualifying && s.last_gate < 0 && scene.front &&
+        road.length() - s.cursor.s > 200.) {
+        // Build a gap before the final approach to the timing line, using observed traffic.
+        double desired_gap = (2. + p.judgement) * s.v;
+        if (scene.front->ds < desired_gap)
+            m.speed_limit = std::max(12., scene.front->speed - 3.);
+    }
     if (!solo || water > .03 || intent.mode == Tactic::damaged || care > .35) {
         // Braking envelope along the chosen offset, sampled over a local horizon.
         // For a parallel arc k_d=k/(1-k*d). Use the conservative envelope at

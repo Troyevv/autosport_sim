@@ -8,7 +8,7 @@ from pydantic import Field
 from .. import components, personal_engineering
 from ..domain import RuleError
 from ..staff_input import Fields, Id
-from ..statistics.models import Fact, Session as Context
+from ..statistics.models import Context as OrganizationContext, Fact, Session as Context
 from . import practice_engineering as engineers
 from . import practice_timing as timing
 from . import qualifying
@@ -30,9 +30,21 @@ class Decision(Fields):
     entry: Id
     decision: Literal["approve", "reject", "delegate"]
     priority: Priority | None = None
+    goal: (
+        Literal[
+            "qualifying-pace",
+            "fuel-consumption",
+            "long-run",
+            "component-ab",
+            "driver-adaptation",
+            "tyre-evaluation",
+        ]
+        | None
+    ) = None
     laps: int | None = Field(default=None, ge=1, le=30)
     fuel_kg: float | None = Field(default=None, gt=0, le=250)
     minutes: int | None = Field(default=None, ge=1, le=240)
+    mode: Literal["manual", "recommend", "auto"] | None = None
     spare_sets: int | None = Field(default=None, ge=0, le=32)
 
 
@@ -60,6 +72,15 @@ def calendar_event(world, event_id, day):
     return event
 
 
+def assignments(state, world, event, roster):
+    teams = sorted({world["entries"][e]["org"] for e in roster})
+    return {
+        r["entry"]: r
+        for org in teams
+        for r in personal_engineering.briefing(state, world, event, team=org)
+    }
+
+
 def prepare(state, world, event, mode, *, entries=None):
     office = state.setdefault("race_preparation", {})
     if event["id"] in office:
@@ -73,15 +94,24 @@ def prepare(state, world, event, mode, *, entries=None):
         and (entries is None or e in entries)
         and (not event.get("org") or event["org"] == row["org"])
     )
-    teams = sorted({world["entries"][e]["org"] for e in roster})
-    duty = {
-        r["entry"]: r
-        for org in teams
-        for r in personal_engineering.briefing(state, world, event["id"], team=org)
-    }
+    duty = assignments(state, world, event["id"], roster)
     previous = [w for w in office.values() if w["series"] == series and w["history"]]
     rivals = previous[-1]["grids"] if previous else {}
     track = load_layout(layout)
+    weather_entry = next(
+        (
+            eid
+            for eid in roster
+            if eid in duty and duty[eid]["drivers"] and eligible(state, eid)
+        ),
+        None,
+    )
+    forecast = None
+    if weather_entry:
+        weather_station = Session.for_event(
+            state, event["id"], [weather_entry], kind="practice", weekend_start_s=36000
+        )
+        forecast = weather_station.forecast(0.0, 600.0)
     weekend = dict(
         version=1,
         event=event["id"],
@@ -130,6 +160,7 @@ def prepare(state, world, event, mode, *, entries=None):
                 layout=layout,
                 length_m=track.info["length_m"],
                 sectors=track.info["sectors"],
+                forecast=forecast,
             ),
             dict(memory, applicable=applicable) if memory else {},
             rivals,
@@ -143,6 +174,7 @@ def prepare(state, world, event, mode, *, entries=None):
         weekend["entries"][eid] = dict(
             org=row["org"],
             category=row["category"],
+            number=row["number"],
             context=context,
             brief=brief,
             control=control,
@@ -181,7 +213,7 @@ def decide(state, weekend, order):
         raise RuleError("Для ручной программы укажите приоритет.")
     priority = order.priority or entry["brief"]["recommended"]
     plan = (
-        engineers.programme(entry["brief"], priority)
+        engineers.programme(entry["brief"], priority, order.goal)
         if order.decision != "reject"
         else None
     )
@@ -195,6 +227,8 @@ def decide(state, weekend, order):
             if value is not None:
                 plan[key] = value
     entry["plan"] = plan
+    if order.mode:
+        entry["control"] = order.mode
     if order.decision == "delegate":
         entry["control"] = "auto"
     weekend["log"].append(
@@ -235,10 +269,51 @@ def open_session(state, world, weekend):
             i + 1, dict(stage, name=stage["name"] + "-B", variant="b")
         )
     previous = weekend["history"][-1] if weekend["history"] else None
-    candidates = qualifying.admitted(stage, roster, previous)
+    practice_times = {}
+    for heat in weekend["history"]:
+        if heat["stage"]["kind"] == "practice":
+            for result in heat["order"]:
+                practice_times.setdefault(result["entry"], []).extend(result["times"])
+    practice_order = [r["entry"] for r in qualifying.classify(practice_times)]
+    candidates = qualifying.admitted(
+        stage, roster, previous, practice_order=practice_order
+    )
     options, work = {}, {}
+    team_work = {}
+    duties = assignments(state, world, weekend["event"], candidates)
+
     for eid in candidates:
         row = roster[eid]
+        row["withdrawal"] = None
+        duty = duties.get(eid)
+        if not duty or not duty["drivers"]:
+            row["withdrawal"] = "нет доступного пилота"
+            continue
+        brief = row["brief"]
+        chief = components.specialists(state, world, world["entries"][eid]).get(
+            "chief-mechanic"
+        )
+        if (
+            duty["engineer"] != brief["engineer"]
+            or set(duty["drivers"]) != set(brief["crew"])
+            or chief != brief["mechanic"]
+        ):
+            row["brief"] = engineers.minutes(
+                state,
+                world,
+                world["entries"][eid],
+                duty,
+                brief["track"],
+                row["memory"],
+                brief["rivals"],
+            )
+            row["context"][2] = duty["drivers"]
+            row["plan"].update(engineer=duty["engineer"], mechanic=chief)
+            weekend["log"].append(
+                dict(
+                    stage=i, entry=eid, decision="staff-change", actor=duty["engineer"]
+                )
+            )
         if not eligible(state, eid):
             row["withdrawal"] = "нет исправного допущенного комплекта"
             continue
@@ -262,13 +337,20 @@ def open_session(state, world, weekend):
             else:
                 mechanic = row["brief"]["mechanic"]
                 skill = state["people"][mechanic]["skills"].get("Сборка", 35)
-                work[eid] = ceil(180 * (1.5 - skill / 125))
+                duration = ceil(
+                    180
+                    * (1.5 - skill / 125)
+                    * (1 + state["people"][mechanic]["fatigue"] / 200)
+                )
+                work[eid] = team_work.get(mechanic, 0) + duration
+                team_work[mechanic] = work[eid]
                 row["jobs"].append(
                     dict(
                         stage=i,
                         status="component-fitted",
                         mechanic=mechanic,
-                        seconds=work[eid],
+                        seconds=duration,
+                        release_s=work[eid],
                         instance=pair["b"],
                         removed=pair["a"],
                     )
@@ -291,7 +373,50 @@ def open_session(state, world, weekend):
             if stage["kind"] != "qualifying"
             else crew[0]
         )
+        if row["category"] == "LMGT3" and stage["kind"] == "qualifying":
+            if stage["name"].endswith(("-Q", "-Hyperpole")):
+                bronze = next(
+                    (
+                        pid
+                        for pid in crew
+                        if row["brief"]["crew"][pid]["grade"] == "bronze"
+                    ),
+                    None,
+                )
+                if not bronze:
+                    row["withdrawal"] = "нет допущенного пилота Bronze"
+                    row["reserve_kg"] += fuel
+                    row["tank_kg"] = 0.0
+                    continue
+                driver = bronze
+        if stage["name"].endswith(("-H1", "-H2")):
+            driver = crew[1 % len(crew)] if stage["name"].endswith("-H1") else crew[0]
+            if stage["name"].endswith("-H2") and len(crew) < 2:
+                row["withdrawal"] = "для H2 требуется смена пилота"
+                continue
+        nominations = {}
+        if (
+            plan["goal"] == "tyre-evaluation"
+            and plan["tyre_sets"]
+            and stage["kind"] != "qualifying"
+        ):
+            # Nominate an unused serial; the existing compound is binding after its first outing.
+            from .vehicles import compounds
+
+            choices = compounds(row["category"])
+            available = components.stockroom(state, world, world["entries"][eid])
+            for serial in plan["tyre_sets"]:
+                if serial in available and not components.race_condition(state, serial):
+                    nominations[serial] = (
+                        "C4"
+                        if "C4" in choices
+                        else "soft"
+                        if "soft" in choices
+                        else "slick"
+                    )
+                    break
         options[eid] = dict(
+            spare_compounds=nominations,
             setup=row["setup"],
             driver=driver,
             fuel=fuel,
@@ -326,12 +451,10 @@ def open_session(state, world, weekend):
     for car in session._config["field"]:
         eid = car["entry"]
         row = roster[eid]
-        if stage["kind"] == "qualifying":
-            weekend["locked"][eid] = dict(
-                setup=dict(row["setup"]), mounted=components.mounting(state, eid).copy()
-            )
+
         runs[eid] = dict(
             mode="baseline",
+            deadline=stage["seconds"],
             samples=[],
             last_disruption=-1.0,
             pit=False,
@@ -339,6 +462,7 @@ def open_session(state, world, weekend):
             times=[],
             before=None,
             trial=None,
+            tyre_trial=None,
             decision=None,
             set=car["tyre_set"],
             forecast=forecast,
@@ -355,18 +479,21 @@ def open_session(state, world, weekend):
 
 def classify_lap(row, run, obs, stage, second):
     plan = row["plan"]
-    if obs["timed"] and obs["at"] - obs["seconds"] < stage["seconds"]:
+    if obs["timed"] and obs["at"] - obs["seconds"] < run["deadline"]:
         run["times"].append([round(obs["seconds"] * 1e6), round(obs["at"] * 1e6)])
     run["laps"].append(obs)
     if run["mode"] not in {"baseline", "verify"}:
         return None
     if stage["kind"] == "qualifying":
-        if len(run["times"]) >= 2 or second >= stage["seconds"]:
+        if len(run["times"]) >= 2 or second >= run["deadline"]:
             run["mode"] = "return"
-            return PitRequest(garage=True, repair=stage["kind"] != "qualifying")
+            return PitRequest(garage=True)
         return None
     if not obs["clean"]:
         return None
+    if run["mode"] == "verify" and run["tyre_trial"]:
+        run.update(mode="return", decision="tyre-series-complete")
+        return PitRequest(garage=True)
     if run["mode"] == "verify":
         verdict = engineers.compare(run["before"], obs)
         run["decision"] = verdict
@@ -381,6 +508,26 @@ def classify_lap(row, run, obs, stage, second):
         return PitRequest(garage=True, repair=stage["kind"] != "qualifying")
     if sum(lap["clean"] for lap in run["laps"]) < plan["laps"]:
         return None
+    if plan["goal"] == "tyre-evaluation":
+        spare = next(
+            (
+                item
+                for item in run["sets"]
+                if item["serial"] in plan["tyre_sets"]
+                and item["serial"] != obs["set"]
+                and ((item["compound"] in {"intermediate", "wet"}) == obs["wet"])
+            ),
+            None,
+        )
+        if spare and second + 2 * obs["seconds"] < min(
+            stage["seconds"], plan["minutes"] * 60
+        ):
+            run.update(mode="fitting", before=obs, tyre_trial=spare["serial"])
+            return PitRequest(tyres=spare["serial"])
+        run.update(
+            mode="return", decision="tyre-allocation" if not spare else "time-limit"
+        )
+        return PitRequest(garage=True)
     trial = engineers.hypothesis(row["brief"], row["setup"], obs, plan)
     if (
         obs["wet"]
@@ -423,6 +570,12 @@ def consume(weekend, session, batch, tick):
             run["pit"] = True
         elif kind == "pit-exit":
             run["pit"] = False
+            if stage["kind"] == "qualifying":
+                weekend["locked"].setdefault(
+                    eid, dict(setup=dict(row["setup"]), mounted=dict(run["manifest"]))
+                )
+        elif kind == "tyre-change" and run["tyre_trial"] and run["mode"] == "fitting":
+            run["mode"] = "verify"
         elif kind == "setup-fitted":
             row["setup"].update(e["measurements"])
             row["jobs"].append(
@@ -542,8 +695,61 @@ def close_session(state, world, weekend, session, ctx, facts):
             if before:
                 for pair in row["brief"]["lab"]:
                     if pair["b"] == row["plan"]["pair"]["b"]:
-                        row["correlations"].append(
-                            engineers.correlate(pair, before, clean[0])
+                        observation = clean[0]
+                        result = engineers.correlate(pair, before, observation)
+                        row["correlations"].append(result)
+                        reference = f"{active['id']}/{eid}/{pair['report']}"
+                        unit = {"lift_area_m2": "m2", "power_kw": "kW"}.get(
+                            pair["metric"], pair["metric"].rsplit("_", 1)[-1]
+                        )
+                        measure = dict(quantity=pair["metric"], unit=unit)
+                        facts.append(
+                            Fact(
+                                version=1,
+                                day=state["date"],
+                                access="technical",
+                                data=dict(
+                                    kind="track-comparison",
+                                    source_id=reference,
+                                    context=ctx[eid],
+                                    laboratory_report=pair["report"],
+                                    method=pair["method"],
+                                    metric=pair["metric"],
+                                    baseline_instance=before["manifest"][pair["axis"]],
+                                    candidate_instance=observation["manifest"][
+                                        pair["axis"]
+                                    ],
+                                    baseline_drawing=pair["drawing_a"],
+                                    candidate_drawing=components.spec(
+                                        state, observation["manifest"][pair["axis"]]
+                                    )["id"],
+                                    baseline_session=before["session"],
+                                    baseline_lap=before["lap"],
+                                    candidate_lap=observation["lap"],
+                                    measured_difference=dict(
+                                        measure, value=result["observed"]
+                                    )
+                                    if "observed" in result
+                                    else None,
+                                ),
+                            )
+                        )
+                        facts.append(
+                            Fact(
+                                version=1,
+                                day=state["date"],
+                                access="estimate",
+                                data=dict(
+                                    kind="estimate",
+                                    source_id=reference,
+                                    context=ctx[eid].model_dump(
+                                        include=set(OrganizationContext.model_fields)
+                                    ),
+                                    **measure,
+                                    low=pair["predicted"] - pair["uncertainty"],
+                                    high=pair["predicted"] + pair["uncertainty"],
+                                ),
+                            )
                         )
         if clean and row["brief"]["engineer"]:
             from ..council.observations import Observation, receive
@@ -588,12 +794,36 @@ def close_session(state, world, weekend, session, ctx, facts):
                 ),
             )
         row["reports"].append(report)
+        if stage["kind"] != "qualifying":
+            new_priority = None
+            if report["decision"] in {"inconclusive", "rain-interrupted"}:
+                new_priority = "adaptation"
+            elif report["decision"] == "worse":
+                new_priority = "points"
+            elif stage.get("variant") == "b":
+                new_priority = "pace"
+            if (
+                new_priority
+                and new_priority != row["plan"]["priority"]
+                and stage.get("variant") != "a"
+            ):
+                row["brief"]["recommended"] = new_priority
+                report["recommendation"] = new_priority
+                if row["control"] == "auto":
+                    updated = engineers.programme(row["brief"], new_priority)
+                    for key in ("fuel_kg", "minutes"):
+                        updated[key] = min(updated[key], row["plan"][key])
+                    updated["tyre_sets"] = row["plan"]["tyre_sets"]
+                    row["plan"] = updated
         for code, measures in [
             (
-                "programme/" + row["plan"]["priority"],
+                "programme/"
+                + report["plan"]["priority"]
+                + "/"
+                + report["plan"]["goal"],
                 {
-                    "planned_laps": row["plan"]["laps"],
-                    "fuel_kg": row["plan"]["fuel_kg"],
+                    "planned_laps": report["plan"]["laps"],
+                    "fuel_kg": report["plan"]["fuel_kg"],
                 },
             ),
             (
@@ -678,19 +908,24 @@ def run_session(state, world, weekend, seconds, *, recorder=None):
                 for eid, rows in batch["rows"].items()
             }
         active["tick"] += 250
+        if stage["kind"] == "qualifying":
+            clock = session.race_control()["race_clock_s"]
+            for run in active["runs"].values():
+                run["deadline"] = stage["seconds"] + active["tick"] / 50 - clock
         consume(weekend, session, batch, active["tick"])
         facts.extend(session.event_facts(batch, ctx))
         elapsed = active["tick"] / 50
+        limit = max(r["deadline"] for r in active["runs"].values())
         # In qualifying a lap begun before the signal can still count.
         overtime = stage["kind"] == "qualifying" and any(
             r["mode"] != "done"
-            and (not r["laps"] or r["laps"][-1]["at"] < stage["seconds"])
+            and (not r["laps"] or r["laps"][-1]["at"] < r["deadline"])
             for r in active["runs"].values()
         )
         if (
             all(r["mode"] == "done" for r in active["runs"].values())
-            or elapsed >= stage["seconds"]
-            and (not overtime or elapsed >= stage["seconds"] + 600)
+            or elapsed >= limit
+            and (not overtime or elapsed >= limit + 600)
         ):
             close_session(state, world, weekend, session, ctx, facts)
             break

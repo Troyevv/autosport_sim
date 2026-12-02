@@ -173,6 +173,23 @@ class Estimate(Fields):
         return self
 
 
+class TrackComparison(Fields):
+    kind: Literal["track-comparison"]
+    source_id: Id
+    context: Session
+    laboratory_report: Id
+    method: Literal["cfd", "tunnel", "bench"]
+    metric: Id
+    baseline_session: Id
+    baseline_instance: Id
+    candidate_instance: Id
+    baseline_drawing: Id
+    candidate_drawing: Id
+    baseline_lap: Positive
+    candidate_lap: Positive
+    measured_difference: Measurement | None = None
+
+
 class Fact(Fields):
     version: Version
     day: Day
@@ -180,7 +197,14 @@ class Fact(Fields):
     origin: Literal["simulation", "initial"] = "simulation"
     access: Access
     data: Annotated[
-        Result | Lap | SessionEvent | RaceNotice | Record | Milestone | Estimate,
+        Result
+        | Lap
+        | SessionEvent
+        | RaceNotice
+        | Record
+        | Milestone
+        | Estimate
+        | TrackComparison,
         Field(discriminator="kind"),
     ]
 
@@ -196,6 +220,7 @@ class Fact(Fields):
             "engineering-report": "technical",
             "research-report": "technical",
             "estimate": "estimate",
+            "track-comparison": "technical",
         }.get(self.data.kind)
         if self.access != "public" and self.data.context.org is None:
             raise ValueError("Закрытым данным требуется организация с правом доступа.")
