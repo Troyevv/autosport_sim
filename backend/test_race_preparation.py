@@ -63,6 +63,8 @@ def test_meeting_real_stops_replay_timing_and_sealed_grid(career):
                     preparation.Decision(event=MONZA, entry=eid, decision="delegate"),
                 )
     assert preparation.prepare(state, world, event, "manual") is w
+    with pytest.raises(ValueError, match="published qualifying grid"):
+        Session.for_event(state, MONZA, field, kind="race")
     assert len(set(v["brief"]["engineer"] for v in w["entries"].values())) == 2
     # The event bulletin for this integration fixture has one free practice before Q1.
     w["schedule"] = [w["schedule"][0], *w["schedule"][3:]]
@@ -91,6 +93,10 @@ def test_meeting_real_stops_replay_timing_and_sealed_grid(career):
         facts.extend(preparation.run_session(state, world, w, 14400))
     assert w["grids"]["Q"] and w["locked"]
     assert any(f.data.kind == "entry-result" and f.data.adjusted_us for f in facts)
+    assert not any(
+        getattr(f.data, "code", None) in {"attack", "counterattack", "defence"}
+        for f in facts
+    )
     with storage.transaction(True) as db:
         for _ in range(2):
             for i in range(0, len(facts), 512):
@@ -214,8 +220,16 @@ def test_native_forbids_setup_order_in_qualifying():
     ],
 )
 def test_physical_candidate_uses_existing_lab_reports_and_stock(
-    career, axis, metric, methods
+    career, axis, metric, methods, monkeypatch
 ):
+    # The numerical correlation fixture uses a dry test window. A separate
+    # physical integration below covers interruption by a moving weather front.
+    factory = Session.for_event.__func__
+
+    def dry(cls, *args, **kwargs):
+        return factory(cls, *args, **kwargs, weather={})
+
+    monkeypatch.setattr(Session, "for_event", classmethod(dry))
     from .components.registry import register_instance, register_revision
     from .race import practice_engineering as engineers
 
@@ -444,3 +458,26 @@ def test_car_returns_after_missing_a_heat(career):
     start = resumed._config["field"][0]["start"]
     assert start["energy"] == 10.0
     assert start["coolant"] == pytest.approx(22 + 68 * exp(-2000 / 1200))
+
+
+def test_mechanics_replace_unserviceable_stock_before_release(career):
+    _, state, world, event = career
+    eid = "f1-4"
+    w = preparation.prepare(state, world, event, "auto", entries=[eid])
+    car = w["entries"][eid]
+    mounted = components.mounting(state, eid)
+    spare = car["plan"]["tyre_sets"][0]
+    broken = mounted["tyre"]
+    assert components.spec(state, spare)["id"] == components.spec(state, broken)["id"]
+    state["components"]["condition"][broken] = dict(
+        distance_m=40, wear_ppm=1000000, damaged=True
+    )
+    preparation.run_session(state, world, w, 5)
+    job = car["jobs"][-1]
+    assert job["instance"] == spare and job["removed"] == broken
+    assert job["release_s"] > 5
+    cp = w["active"]["checkpoint"]
+    service = cp["config"]["field"][0]["service"]
+    native = cp["native"]["states"][eid]
+    assert native["stop"]["crew_fatigue"] > service["fatigue"]
+    assert native["distance"] == pytest.approx(0, abs=0.1)

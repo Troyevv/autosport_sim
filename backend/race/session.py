@@ -179,17 +179,21 @@ class Session:
             for row in field
         ]
         if pit_release:
+            if release_delays:
+                field.sort(key=lambda car: release_delays.get(car["entry"], 0))
             road = layout.track.ribbon(Road.pit)
             spacing = max(length for length, _, _ in envelopes) + 1.8
             pole = road.length - 2 * spacing
             if pole - len(field) * spacing <= 0:
                 raise ValueError("Field exceeds pit exit staging capacity")
             grid = [(pole - i * spacing, 0.0) for i in range(len(field))]
-            for i, row in enumerate(field):
-                release = (release_delays or {}).get(row["entry"], 0)
-                row["start"].update(
-                    v=0.0, pit_release_tick=150 * i + ceil(50 * release)
-                )
+            release_tick = 0
+            for row in field:
+                ready = ceil(50 * (release_delays or {}).get(row["entry"], 0))
+                release_tick = max(ready, release_tick)
+                row["start"].update(v=0.0, pit_release_tick=release_tick)
+                # Staged cars share an exit lane. Leave room for the preceding out-lap.
+                release_tick += 450
         else:
             grid = layout.grid(len(field), envelopes)
         for row, (s, d) in zip(field, grid, strict=True):
@@ -251,6 +255,11 @@ class Session:
             rules.update(sc=False, vsc=False)
             for car in field:
                 car["service"]["timed_qualifying"] = kind == "qualifying"
+                if "fitting_window" in car:
+                    start, end = car["fitting_window"]
+                    car["service"].update(
+                        fitting_start=50 * start, fitting_end=50 * end
+                    )
         self._lock = Lock()
         self._config = dict(
             layout_id=layout_id,
@@ -315,7 +324,7 @@ class Session:
         ):
             raise ValueError("No circuit session on the career date for this event")
         preparation = state.get("race_preparation", {}).get(event_id, {})
-        if conditions.get("kind") in {"race", "sprint"} and preparation.get("grids"):
+        if conditions.get("kind") in {"race", "sprint"} and preparation:
             grids = preparation["grids"]
             if grid_id is None:
                 if conditions["kind"] == "sprint":
@@ -353,9 +362,15 @@ class Session:
                     state,
                     entry,
                     wet=conditions.get("water_mm", 0) > 0,
-                    **{k: v for k, v in opt.items() if k != "allowed_spares"},
+                    **{
+                        k: v
+                        for k, v in opt.items()
+                        if k not in {"allowed_spares", "fitting_window"}
+                    },
                 )
             )
+            if "fitting_window" in opt:
+                field[-1]["fitting_window"] = opt["fitting_window"]
             if "allowed_spares" in opt:
                 field[-1]["spares"] = {
                     k: v

@@ -257,8 +257,12 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
                     in(p.wheelbase, .5, p.length) && in(p.dry_mass, 25, 5000) && in(p.gears, 1, 12),
                 "invalid vehicle specification");
         bool in_pit = start.pit_release_tick >= 0;
+        p.service.practice_traffic = in_pit;
         require(!in_pit || (!env_.race_start && start.pit_release_tick <= 86400 / dt),
                 "invalid pit release");
+        require(p.service.fitting_start >= 0 && p.service.fitting_start <= p.service.fitting_end &&
+                    (!p.service.fitting_end || p.service.fitting_end <= start.pit_release_tick),
+                "invalid workshop interval");
         const auto origin = in_pit ? Road::pit : Road::circuit;
         const auto &start_road = track.ribbon(origin);
         require(in(start.s, 0, start_road.length()) && start.s < start_road.length() &&
@@ -557,7 +561,9 @@ void Dynamics::step(Batch &batch) {
         for (auto i : indices) {
             const auto &s = cars_[i].state;
             previous = std::max(previous, s.stop.crew_fatigue);
-            working |= !s.retired && s.stop.phase == Phase::working;
+            const auto &service = cars_[i].spec.service;
+            working |= (!s.retired && s.stop.phase == Phase::working) ||
+                       (tick_ >= service.fitting_start && tick_ < service.fitting_end);
         }
         double updated = std::clamp(previous + (working ? dt / 600. : -dt / 7200.), 0., 1.);
         for (auto i : indices)

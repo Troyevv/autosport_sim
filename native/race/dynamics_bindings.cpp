@@ -339,6 +339,8 @@ ServiceConfig service(const py::dict &row) {
     READ(serial_fuel);
     if (data.contains("garage_access")) READ(garage_access);
     if (data.contains("timed_qualifying")) READ(timed_qualifying);
+    if (data.contains("fitting_start")) READ(fitting_start);
+    if (data.contains("fitting_end")) READ(fitting_end);
     if (data.contains("setup_work")) READ(setup_work);
     auto fitted = data["fitted"].cast<py::dict>();
     for (int i = 0; i < slot_count; ++i) {

@@ -225,10 +225,14 @@ Intent decide(const Vehicle &c, const Scene &scene, double base, double bend, Cl
         return {Tactic::launch, c.grid_offset};
     if (r && -r->ds < 12 + .35 * s.v && r->speed > s.v + 1 && (r->lapping || r->different_class))
         return {Tactic::yield, s.d, r};
-    if (c.spec.service.timed_qualifying && s.last_gate < 0) {
-        if (r && r->ds > -35 && r->speed > s.v + 2)
+    if (c.spec.service.practice_traffic) {
+        // No position to defend on a timed run. Yield to faster traffic and use
+        // a clear interval instead of starting a battle over the racing line.
+        if (r && r->ds > -40 && r->speed > s.v + 2)
             return {Tactic::yield, s.d, r};
-        return {Tactic::pursue, base, f};
+        if (f && f->ds < 16. + 1.5 * s.v)
+            return {Tactic::pursue, base, f};
+        return {Tactic::clear, base};
     }
     if (scene.target && !scene.target->crossing) {
         auto &v = *scene.target;

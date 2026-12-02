@@ -373,7 +373,10 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
     hold.brake = 1;
     hold.deploy = 0;
     hold.drs = false;
-    if (stop.phase == Phase::outbound && tick < stop.ready) return hold;
+    if (stop.phase == Phase::outbound && tick < stop.ready) {
+        hold.ignition = false;
+        return hold;
+    }
     if (s.retired) {
         hold.ignition = false;
         return hold;

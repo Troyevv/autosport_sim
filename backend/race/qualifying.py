@@ -248,3 +248,19 @@ def grids(series, history):
     if series == "wec":
         result["race"] = result.get("Hypercar", []) + result.get("LMGT3", [])
     return result
+
+
+def published_grids(series, history, remaining):
+    pending = {stage["grid"] for stage in remaining if stage["kind"] == "qualifying"}
+    aliases = dict(
+        sprint={"Q1"}, R1={"Q1"}, R2={"Q2"}, R3={"Q1", "Q2"}, race={"Hypercar", "LMGT3"}
+    )
+    if series in {"f4-gb", "f4-es"}:
+        aliases["R2"] = {"Q1"}
+    if series == "f4-gb":
+        aliases["R3"] = {"Q1"}
+    return {
+        name: entries
+        for name, entries in grids(series, history).items()
+        if not (aliases.get(name, {name}) & pending)
+    }

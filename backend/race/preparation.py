@@ -278,7 +278,7 @@ def open_session(state, world, weekend):
     candidates = qualifying.admitted(
         stage, roster, previous, practice_order=practice_order
     )
-    options, work = {}, {}
+    options, work, starts = {}, {}, {}
     team_work = {}
     duties = assignments(state, world, weekend["event"], candidates)
 
@@ -314,48 +314,90 @@ def open_session(state, world, weekend):
                     stage=i, entry=eid, decision="staff-change", actor=duty["engineer"]
                 )
             )
-        if not eligible(state, eid):
-            row["withdrawal"] = "нет исправного допущенного комплекта"
-            continue
         plan = row["plan"]
         pair = plan["pair"]
+        entry = world["entries"][eid]
+        mounted = components.mounting(state, eid)
+        replacements = {}
+        if not eligible(state, eid) and eid not in weekend["locked"]:
+            available = sorted(components.stockroom(state, world, entry))
+            for slot, serial in mounted.items():
+                if components.serviceable(state, serial):
+                    continue
+                same = next(
+                    (
+                        spare
+                        for spare in available
+                        if components.spec(state, spare)["id"]
+                        == components.spec(state, serial)["id"]
+                        and (slot != "tyre" or spare in plan["tyre_sets"])
+                    ),
+                    None,
+                )
+                if not same:
+                    replacements.clear()
+                    break
+                replacements[slot] = same
         if (
             pair
             and stage.get("variant") == "b"
-            and row["brief"]["mechanic"]
-            and components.mounting(state, eid).get(pair["axis"]) == pair["a"]
+            and mounted.get(pair["axis"]) == pair["a"]
         ):
-            # Use the dated installation authority, allocation and stock rules of the team.
+            replacements[pair["axis"]] = pair["b"]
+
+        mechanic = row["brief"]["mechanic"]
+        for slot, serial in replacements.items():
+            if not mechanic:
+                break
+            skill = state["people"][mechanic]["skills"].get("Сборка", 35)
+            base_s = {"tyre": 25, "engine": 900, "gearbox": 600}.get(slot, 180)
+            duration = ceil(
+                base_s
+                * (1.5 - skill / 125)
+                * (1 + state["people"][mechanic]["fatigue"] / 200)
+            )
+            start = team_work.get(mechanic, 0)
+            limit = (
+                stage["seconds"]
+                if stage["kind"] == "qualifying"
+                else min(stage["seconds"], plan["minutes"] * 60)
+            )
+            if start + duration >= limit:
+                row["jobs"].append(
+                    dict(
+                        stage=i,
+                        status="unavailable",
+                        reason="не хватает времени на замену",
+                    )
+                )
+                break
             try:
                 components.install(
                     state,
                     world,
-                    components.Install(entry=eid, instance=pair["b"]),
+                    components.Install(entry=eid, instance=serial),
                     row["org"],
                 )
             except RuleError as exc:
                 row["jobs"].append(dict(stage=i, status="unavailable", reason=str(exc)))
-            else:
-                mechanic = row["brief"]["mechanic"]
-                skill = state["people"][mechanic]["skills"].get("Сборка", 35)
-                duration = ceil(
-                    180
-                    * (1.5 - skill / 125)
-                    * (1 + state["people"][mechanic]["fatigue"] / 200)
+                break
+            starts.setdefault(eid, start)
+            work[eid] = start + duration
+            team_work[mechanic] = work[eid]
+            row["jobs"].append(
+                dict(
+                    stage=i,
+                    status="component-fitted",
+                    mechanic=mechanic,
+                    seconds=duration,
+                    release_s=work[eid],
+                    instance=serial,
+                    removed=mounted[slot],
                 )
-                work[eid] = team_work.get(mechanic, 0) + duration
-                team_work[mechanic] = work[eid]
-                row["jobs"].append(
-                    dict(
-                        stage=i,
-                        status="component-fitted",
-                        mechanic=mechanic,
-                        seconds=duration,
-                        release_s=work[eid],
-                        instance=pair["b"],
-                        removed=pair["a"],
-                    )
-                )
+            )
+        if not eligible(state, eid):
+            row["withdrawal"] = "нет исправного допущенного комплекта"
+            continue
         target = (
             plan["fuel_kg"]
             if stage["kind"] != "qualifying"
@@ -423,12 +465,16 @@ def open_session(state, world, weekend):
             fuel=fuel,
             allowed_spares=plan["tyre_sets"],
         )
+        if eid in work:
+            options[eid]["fitting_window"] = [starts[eid], work[eid]]
     if not options:
         weekend["history"].append(
             dict(stage=dict(stage), order=[], status="no-runners")
         )
         weekend["stage"] += 1
-        weekend["grids"] = qualifying.grids(weekend["series"], weekend["history"])
+        weekend["grids"] = qualifying.published_grids(
+            weekend["series"], weekend["history"], weekend["schedule"][i + 1 :]
+        )
         weekend["clock"] += stage["seconds"]
         return None
     session_id = f"{weekend['event']}/{stage['name']}"
@@ -697,16 +743,15 @@ def close_session(state, world, weekend, session, ctx, facts):
             stage.get("variant") == "b"
             and row["plan"]["pair"]
             and row["reports"]
-            and clean
+            and run["laps"]
         ):
-            before = next(
-                (lap for lap in row["reports"][-1]["laps"] if lap["clean"]), None
-            )
-            if before:
+            previous_laps = row["reports"][-1]["laps"]
+            if previous_laps:
                 for pair in row["brief"]["lab"]:
                     if pair["b"] == row["plan"]["pair"]["b"]:
-                        observation = clean[0]
-                        result = engineers.correlate(pair, before, observation)
+                        before, observation, result = engineers.matched_test(
+                            pair, previous_laps, run["laps"]
+                        )
                         row["correlations"].append(result)
                         reference = f"{active['id']}/{eid}/{pair['report']}"
                         unit = {"lift_area_m2": "m2", "power_kw": "kW"}.get(
@@ -889,7 +934,11 @@ def close_session(state, world, weekend, session, ctx, facts):
     weekend["history"].append(
         dict(stage=dict(stage), order=order, admission_review=review)
     )
-    weekend["grids"] = qualifying.grids(weekend["series"], weekend["history"])
+    weekend["grids"] = qualifying.published_grids(
+        weekend["series"],
+        weekend["history"],
+        weekend["schedule"][weekend["stage"] + 1 :],
+    )
     weekend.update(
         previous=cp,
         active=None,

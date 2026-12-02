@@ -357,3 +357,18 @@ def correlate(pair, a, b):
         if abs(delta - pair["predicted"]) <= uncertainty
         else "discrepant",
     )
+
+
+def matched_test(pair, baseline, candidate):
+    # Prefer admissible samples with similar fuel loads. Selection is independent
+    # of whether the result agrees with the laboratory or improves lap time.
+    return min(
+        ((a, b, correlate(pair, a, b)) for a in baseline for b in candidate),
+        key=lambda match: (
+            "observed" not in match[2],
+            not (match[0]["clean"] and match[1]["clean"]),
+            abs(match[0]["fuel"] - match[1]["fuel"]),
+            match[0]["lap"],
+            match[1]["lap"],
+        ),
+    )

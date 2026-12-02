@@ -60,7 +60,8 @@ struct ServiceConfig {
     std::vector<Compound> sets;
     double bay{}, offset{}, limit{}, tank{}, fuel_rate{}, wheel_time{}, handover{};
     double skill{}, precision{}, cohesion{}, fatigue{};
-    bool allowed{}, serial_fuel{}, setup_work{}, garage_access{}, timed_qualifying{};
+    int fitting_start{}, fitting_end{};
+    bool allowed{}, serial_fuel{}, setup_work{}, garage_access{}, timed_qualifying{}, practice_traffic{};
 };
 enum class Phase { track, requested, inbound, working, release, outbound, stranded, garage };
 struct Stop {
