@@ -376,7 +376,7 @@ def installation_block(state, entry, staff):
     return None
 
 
-def install(state, world, order, org):
+def install(state, world, order, org, *, programme_tyre=False):
     entry = world["entries"].get(order.entry)
     if not entry or entry["org"] != org:
         raise RuleError("Заявка вне полномочий команды.", 403)
@@ -384,7 +384,12 @@ def install(state, world, order, org):
         preparation = state["race_preparation"].get(event["id"])
         if preparation and event["start"] <= state["date"] <= event["end"]:
             if (
-                entry["id"] in preparation["locked"]
+                (
+                    entry["id"] in preparation["locked"]
+                    and not (
+                        programme_tyre and spec(state, order.instance)["slot"] == "tyre"
+                    )
+                )
                 or preparation["active"]
                 and entry["id"] in preparation["active"]["runs"]
             ):

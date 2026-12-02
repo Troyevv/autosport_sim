@@ -761,6 +761,16 @@ void Dynamics::officiate(size_t first, Batch &batch, const std::vector<size_t> &
                 {"left_at_m", sp.outside_at},
                 {"rejoined_at_m", progress(c)}};
             compare_clean_passage(c, progress(c), len, evidence);
+            if (c.spec.service.timed_qualifying && !sp.forced_excursion) {
+                // A driver knows the transponder station and his speed at departure.
+                // Use that evidence to brake earlier on the next visit to this bend.
+                auto &notes = sp.corner_entry_speeds;
+                notes.resize(size_t(std::ceil(len / 50.)), 0.);
+                double station = std::fmod(std::fmod(sp.outside_at, len) + len, len);
+                auto &target = notes.at(size_t(station / 50.));
+                double observed = std::max(8., std::round(sp.departure_speed * .87));
+                target = target > 0 ? std::min(target, observed) : observed;
+            }
             investigate(c, peer, "track-limits", std::move(evidence), batch);
         }
         sp.outside = off;
@@ -940,6 +950,10 @@ void Dynamics::restore_world(std::vector<Pavement::Strip> strips,
             valid(a.tick >= -1 && a.tick <= tick_ && std::isfinite(a.progress) &&
                   std::isfinite(a.offset) && a.speed >= 0 && a.speed <= 200);
         const int count = int(std::ceil(track_.ribbon(Road::circuit).length() / 10.));
+        valid(sp.corner_entry_speeds.empty() || sp.corner_entry_speeds.size() ==
+              size_t(std::ceil(track_.ribbon(Road::circuit).length() / 50.)));
+        for (double speed : sp.corner_entry_speeds)
+            valid(speed >= 0 && speed <= 200);
         valid(sp.passages.size() <= 4 && sp.last_impact_tick >= -1000 &&
               sp.last_impact_tick <= tick_ && sp.forced_off_until >= 0 &&
               sp.forced_off_until <= tick_ + 50);

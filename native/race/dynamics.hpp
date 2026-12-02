@@ -40,6 +40,7 @@ struct ServiceRequest {
     std::string tyres, driver;
     double fuel{}, wing{}, bias{};
     bool garage{};
+    double cooling{};
 };
 struct Tyre {
     double surface{}, core{}, wear{}, degradation{}, grain{}, blister{}, flat{};
@@ -133,7 +134,7 @@ struct Order {
 };
 struct State {
     SportingState sport;
-    double fitted_wing{}, fitted_bias{};
+    double fitted_wing{}, fitted_bias{}, fitted_cooling{};
     Cursor cursor;
     double d{}, v{}, lateral_v{}, heading{}, fuel{}, energy{}, coolant{}, ax{}, ay{}, shift_left{};
     double used_kj{}, recovered_kj{}, distance{}, last_gate = -1;

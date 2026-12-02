@@ -1,7 +1,7 @@
 """The engineers' notebook. Inputs are signed observations, staff profiles and public timing."""
 
 from math import sqrt
-from statistics import mean, pstdev
+from statistics import mean, median, pstdev
 from hashlib import sha256
 
 from .. import components, personal_engineering, personnel, teamwork
@@ -265,30 +265,104 @@ def feedback(brief, driver, sample):
     )
 
 
-def hypothesis(brief, setup, report, plan):
-    author = brief["engineer"]
-    if not author or not brief["mechanic"] or not report["feedback"]:
+SETUP_DEFAULTS = dict(wing=1.0, bias=0.57, cooling=1.0)
+SETUP_LIMITS = dict(wing=(0.88, 1.14), bias=(0.48, 0.68), cooling=(0.78, 1.20))
+
+
+def hypothesis(brief, setup, report, plan, history=()):
+    if not brief["engineer"] or not brief["mechanic"] or not report["feedback"]:
         return None
     driver = report["feedback"]
-    # Other crew members express a preference, not a measurement from a lap they did not drive.
-    preferences = brief["crew"].values()
+    competence = brief["competence"] / 100
     compromise = (
-        mean(p["preference"] for p in preferences) - driver["preference"]
+        mean(p["preference"] for p in brief["crew"].values()) - driver["preference"]
     ) / 100
-    key = f"{author}/{report['session']}/{report['lap']}/{driver['driver']}"
-    error = (sha256(key.encode()).digest()[0] / 127.5 - 1) * (
-        1 - brief["competence"] / 100
+    key = f"{brief['engineer']}/{report['session']}/{report['lap']}/{driver['driver']}"
+    uncertainty = (sha256(key.encode()).digest()[0] / 127.5 - 1) * (1 - competence)
+    balance = (
+        driver["balance"] + compromise + uncertainty * (1 - driver["quality"] / 150)
     )
-    diagnosis = driver["balance"] + compromise + error * (1 - driver["quality"] / 150)
-    change = 0.04 if diagnosis >= 0 else -0.04
-    if plan["priority"] in {"pace", "rival"} and report["straight_fraction"] > 0.4:
-        change = -0.04
-    new = max(0.88, min(1.14, setup["wing"] + change))
-    if abs(new - setup["wing"]) < 0.001:
-        return dict(
-            setup, bias=round(max(0.48, min(0.68, setup["bias"] + change / 4)), 4)
-        )
-    return dict(setup, wing=round(new, 4))
+    wing = balance
+    if plan["priority"] in {"pace", "rival"}:
+        wing -= max(0, report["straight_fraction"] - 0.35)
+    # Positive front-wheel locking calls for moving brake effort rearwards.
+    signals = {
+        "wing": wing,
+        "bias": -4 * report.get("brake_lock", 0) - report.get("temp_split", 0) / 55,
+    }
+    coolant = report.get("coolant")
+    if coolant is not None and coolant > 99:
+        signals["cooling"] = (coolant - 99) / 15
+    elif coolant is not None and coolant < 85 and plan["priority"] == "pace":
+        signals["cooling"] = -(85 - coolant) / 55
+    # Learn a local direction and step from comparable, completed A/B observations.
+    # A novice puts less weight on past evidence. No outcome is added to vehicle pace.
+    candidates = []
+    for axis, signal in signals.items():
+        strength = min(1.0, abs(signal))
+        span = {"wing": 0.065, "bias": 0.025, "cooling": 0.085}[axis]
+        step = span * (0.25 + 0.75 * strength)
+        direction = 1 if signal >= 0 else -1
+        current = setup.get(axis, SETUP_DEFAULTS[axis])
+        neighbours = [
+            trial
+            for trial in history
+            if trial["axis"] == axis
+            and (
+                not trial.get("manifest")
+                or all(
+                    report.get("manifest", {}).get(k) == v
+                    for k, v in trial["manifest"].items()
+                )
+            )
+            and trial["driver"] == driver["driver"]
+            and trial["compound"] == report.get("compound")
+            and trial["verdict"] in {"better", "worse", "unresolved"}
+            and trial["to"] != trial["from"]
+            and abs(current - trial["from"]) <= 2 * span
+        ]
+        if neighbours:
+            slopes = [
+                -trial["delta_s"] * span / (trial["to"] - trial["from"])
+                for trial in neighbours
+            ]
+            slope = median(slopes)
+            spread = median(abs(v - slope) for v in slopes)
+            weight = (
+                competence
+                * len(slopes)
+                / (len(slopes) + spread / max(0.15, abs(slope)))
+            )
+            # Small signals and contradictory local measurements justify a smaller step.
+            # Convert the measured seconds per search step to units of one timing
+            # discrimination interval. A small unresolved change is weak evidence.
+            prior = max(-1.0, min(1.0, signal))
+            vote = prior * (1 - weight) + max(-3.0, min(3.0, slope / 0.15)) * weight
+            direction = 1 if vote >= 0 else -1
+            strength = abs(vote)
+            failed = [
+                t
+                for t in neighbours
+                if t["verdict"] == "worse"
+                and abs(t["from"] - current) < 0.001
+                and (t["to"] - current) * direction > 0
+            ]
+            if failed:
+                step = min(
+                    step,
+                    min(abs(t["to"] - current) for t in failed)
+                    * (1 - 0.8 * competence),
+                )
+                strength *= 1 - 0.8 * competence
+        lo, hi = SETUP_LIMITS[axis]
+        current = setup.get(axis, SETUP_DEFAULTS[axis])
+        value = round(min(hi, max(lo, current + direction * step)), 4)
+        if strength > 0.015 and value != current:
+            candidates.append((strength, axis, value))
+    if not candidates:
+        return None
+    _, axis, value = max(candidates)
+    return dict(setup, **{axis: value})
 
 
 def compare(a, b):
@@ -307,6 +381,33 @@ def compare(a, b):
         return "inconclusive"
     delta = b["seconds"] - a["seconds"]
     return "worse" if delta > 0.15 else "better" if delta < -0.15 else "unresolved"
+
+
+def verify_setup(before, after, laps):
+    if (
+        before["set"] != after["set"]
+        or abs(before["surface_c"] - after["surface_c"]) > 12
+        or abs(before.get("tyre_wear", 0) - after.get("tyre_wear", 0)) > 0.12
+    ):
+        return "inconclusive"
+    verdict = compare(before, after)
+    if verdict not in {"better", "worse"}:
+        return verdict
+    baseline = [
+        lap["seconds"]
+        for lap in laps
+        if lap["at"] <= before["at"]
+        and lap["setup"] == before["setup"]
+        and lap["set"] == before["set"]
+        and compare(lap, before) != "inconclusive"
+    ]
+    if len(baseline) > 1:
+        centre = median(baseline)
+        noise = max(0.15, median(abs(v - centre) for v in baseline))
+        difference = after["seconds"] - centre
+        if abs(difference) <= noise or (difference < 0) != (verdict == "better"):
+            return "unresolved"
+    return verdict
 
 
 def correlate(pair, a, b):

@@ -573,7 +573,18 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
         if (scene.front->ds < desired_gap)
             m.speed_limit = std::max(12., scene.front->speed - 3.);
     }
-    if (!solo || water > .03 || intent.mode == Tactic::damaged || care > .35) {
+    // A driver can see standing water before reaching it. The braking horizon
+    // must cover the approach from dry pavement as well as a corner already wet.
+    const double sight = std::min(180., s.v * (horizon + 1.) + car.spec.length);
+    bool wet_approach = water > .03;
+    if (env.pavement && car.spec.service.practice_traffic) {
+        for (double fraction : {.25, .5, .75, 1.}) {
+            auto ahead = s.cursor;
+            ahead.s += fraction * sight;
+            wet_approach |= env.pavement->sample(ahead, path.lane).water > .10;
+        }
+    }
+    if (!solo || wet_approach || intent.mode == Tactic::damaged || care > .35) {
         // Braking envelope along the chosen offset, sampled over a local horizon.
         // For a parallel arc k_d=k/(1-k*d). Use the conservative envelope at
         // both the current and planned offset while crossing between them.
@@ -582,19 +593,27 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
         double heat_budget = 1 - .35 * care;
         if (intent.mode == Tactic::damaged)
             heat_budget = std::min(heat_budget, .42);
+        const bool wet_programme = wet_approach && car.spec.service.practice_traffic;
+        const double braking_horizon = wet_programme ? sight : s.v * horizon + car.spec.length;
+        const double wet_reserve = wet_programme ? .70 + .12 * p.rain : 1.;
         for (int i = 0; i <= 8; ++i) {
-            double ds = (s.v * horizon + car.spec.length) * i / 8;
+            double ds = braking_horizon * i / 8;
             auto f = road.frame(s.cursor.s + ds);
             double k = f.curvature;
             double factor = std::max(.35, std::min(1 - k * s.d, 1 - k * path.lane));
             double turn = std::abs(k) / factor;
             auto aero = aerodynamics(car.spec, s.v, m.wake, false, f.section.roughness);
-            if (env.pavement && water > .03) {
+            if (env.pavement && wet_approach) {
                 auto at = s.cursor;
                 at.s += ds;
                 auto film = env.pavement->sample(at, path.lane);
                 double observed = .1 * std::round(film.water * 10);
-                double capacity = car.spec.water_flow * car.spec.compound_drain + 1.;
+                double wear = 0.;
+                if (car.spec.service.practice_traffic) {
+                    for (const auto &tyre : s.tyres)
+                        wear = std::max(wear, .05 * std::round(tyre.wear / .05));
+                }
+                double capacity = car.spec.water_flow * car.spec.compound_drain * (1. - .75 * wear) + 1.;
                 double swept = car.spec.width * .14 * s.v;
                 auto wet_factor = [&](double mm) {
                     return std::max(.23, 1 / (1 + .22 * mm + .65 * mm * swept / capacity));
@@ -603,12 +622,27 @@ void think(const Track &track, const Conditions &env, std::vector<Vehicle> &fiel
                      wet_factor(.25 * std::round(4 * water)) * film.adhesion() *
                      (.78 + .16 * m.grip_estimate);
             }
-            double lateral = mu * (gravity + aero.lift / mass) * heat_budget;
+            // Reserve grip for braking while turning on the observed water.
+            double lateral = mu * (gravity + aero.lift / mass) * heat_budget * wet_reserve;
             // Off the proposed line a driver must reserve tyre force for correcting it.
             if (std::abs(s.d - base) > car.spec.width * .6 || close >= 2)
                 lateral *= .79;
             double apex2 = lateral / std::max(.0001, turn);
             m.speed_limit = std::min(m.speed_limit, std::sqrt(apex2 + 2 * ds * mu * gravity * .65));
+        }
+    }
+    const auto &notes = s.sport.corner_entry_speeds;
+    if (!notes.empty()) {
+        // Preview the marked interval and its approach. Limit the target through
+        // the bend with the normal pedals; tyre forces and official limits still apply.
+        const double lookahead = s.v * horizon + s.v * s.v / (2 * 4.);
+        for (double at = -50.; at < lookahead; at += 50.) {
+            double station = std::fmod(s.cursor.s + at + road.length(), road.length());
+            double target = notes.at(size_t(station / 50.));
+            if (target > 0) {
+                double distance = std::max(0., at - 50. - s.v * .5);
+                m.speed_limit = std::min(m.speed_limit, std::sqrt(target * target + 8. * distance));
+            }
         }
     }
     if (intent.mode == Tactic::damaged) {

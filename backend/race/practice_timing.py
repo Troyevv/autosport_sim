@@ -37,6 +37,11 @@ SENSORS = (
     "marshal_flag",
     "driver_index",
     "set_index",
+    "coolant_c",
+    "fl_lock",
+    "fr_lock",
+    "rl_lock",
+    "rr_lock",
 )
 
 
@@ -80,10 +85,20 @@ def capture(rows, eid, run, gaps):
         yield [*values.values(), traffic]
 
 
-def observation(samples, event, car, session, brief, setup, disrupted):
+def observation(
+    samples, event, car, session, brief, setup, disrupted, invalidated=None
+):
     start = event["time_s"] - event["elapsed_s"]
     selected = [
-        dict(zip((*SENSORS, "traffic"), row, strict=True))
+        dict(
+            zip(
+                (*SENSORS, "traffic"),
+                row
+                if len(row) == len(SENSORS) + 1
+                else [*row[:-1], None, 0, 0, 0, 0, row[-1]],
+                strict=True,
+            )
+        )
         for row in samples
         if start < row[0] / 50 <= event["time_s"]
     ]
@@ -129,7 +144,7 @@ def observation(samples, event, car, session, brief, setup, disrupted):
         set=tyres["serial"],
         setup=dict(setup),
         manifest=dict(car["manifest"], tyre=tyres["serial"]),
-        timed=not disrupted
+        timed=not (disrupted if invalidated is None else invalidated)
         and all(
             not r["pit_road"] and r["marshal_flag"] not in (2, 6) for r in selected
         ),
@@ -149,6 +164,15 @@ def observation(samples, event, car, session, brief, setup, disrupted):
             last[k]
             for k in ("fl_surface_c", "fr_surface_c", "rl_surface_c", "rr_surface_c")
         ),
+        coolant=max(
+            (r["coolant_c"] for r in selected if r["coolant_c"] is not None),
+            default=None,
+        ),
+        brake_lock=mean(
+            (r["fl_lock"] + r["fr_lock"] - r["rl_lock"] - r["rr_lock"]) / 2
+            for r in selected
+        ),
+        tyre_wear=max(last[k] for k in ("fl_wear", "fr_wear", "rl_wear", "rr_wear")),
         fuel_used=max(0.0, selected[0]["fuel_kg"] - last["fuel_kg"]),
         steering=mean(abs(r["steer_rad"]) for r in corners),
         temp_split=mean(

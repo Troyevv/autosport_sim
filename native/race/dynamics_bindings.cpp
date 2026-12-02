@@ -214,11 +214,12 @@ ServiceRequest jobs(const py::dict &data) {
     READ(fuel);
     if (data.contains("wing")) READ(wing);
     if (data.contains("bias")) READ(bias);
+    if (data.contains("cooling")) READ(cooling);
     return x;
 }
 py::dict encode(const ServiceRequest &x) {
     return py::dict("box"_a = x.box, "garage"_a = x.garage, "repair"_a = x.repair, "driver"_a = x.driver,
-                    "tyres"_a = x.tyres, "fuel"_a = x.fuel, "wing"_a = x.wing, "bias"_a = x.bias);
+                    "tyres"_a = x.tyres, "fuel"_a = x.fuel, "wing"_a = x.wing, "bias"_a = x.bias, "cooling"_a = x.cooling);
 }
 Control command(const py::dict &data) {
     Control x;
@@ -426,6 +427,7 @@ py::dict encode(const State &x) {
     WRITE(technical_sequence);
     WRITE(fitted_wing);
     WRITE(fitted_bias);
+    WRITE(fitted_cooling);
     WRITE(d);
     WRITE(v);
     WRITE(lateral_v);
@@ -465,6 +467,7 @@ State decode(const py::dict &data, const Vehicle &car, int version) {
     bool legacy = version == 1;
     State x = car.state;
     if (version >= 7) { READ(fitted_wing); READ(fitted_bias); }
+    if (version >= 8) READ(fitted_cooling);
     if (version >= 5)
         x.sport = load_sport(data["sport"].cast<py::dict>(), version);
     READ(d);
@@ -652,7 +655,7 @@ void bind_dynamics(py::module_ &m) {
                      row["command"] = encode(o.command);
                      orders.append(row);
                  }
-                 data["version"] = 7;
+                 data["version"] = 8;
                  data["world"] = world_checkpoint(d);
                  data["tick"] = d.tick();
                  data["states"] = states;
@@ -661,7 +664,7 @@ void bind_dynamics(py::module_ &m) {
              })
         .def("restore", [](Dynamics &d, const py::dict &checkpoint) {
             int version = checkpoint["version"].cast<int>();
-            if (version < 1 || version > 7)
+            if (version < 1 || version > 8)
                 throw std::invalid_argument("unsupported dynamics checkpoint");
             std::vector<State> states;
             auto saved = checkpoint["states"].cast<py::dict>();

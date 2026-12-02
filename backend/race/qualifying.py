@@ -153,11 +153,13 @@ def classify(results):
 def admission_review(stage, order, wet):
     """Keep first-round non-qualifiers pending an explicit sporting decision."""
     if stage.get("series") == "wec" and stage["name"].endswith("-Q"):
-        return {row["entry"]: "no-time" for row in order if not row["times"]}
+        return {eid: "did-not-start" for eid in stage.get("withdrawals", {})} | {
+            row["entry"]: "no-time" for row in order if not row["times"]
+        }
     if stage.get("series") != "f1" or stage["name"] not in {"Q1", "SQ1"}:
         return {}
     best = next((row["times"][0][0] for row in order if row["times"]), None)
-    pending = {}
+    pending = {eid: "did-not-start" for eid in stage.get("withdrawals", {})}
     for place, row in enumerate(order, 1):
         if not row["times"]:
             pending[row["entry"]] = "no-time"
@@ -168,6 +170,59 @@ def admission_review(stage, order, wet):
         ):
             pending[row["entry"]] = "107-percent"
     return pending
+
+
+def stewards(stage, referrals, entries, runs):
+    """Exceptional admission is separate from the clock and cannot promote a driver to Q2."""
+    decisions = {}
+    for eid, referral in referrals.items():
+        category = entries[eid]["category"]
+        run = runs.get(eid, {})
+        withdrawal = stage.get("withdrawals", {}).get(eid)
+        interrupted = run.get("retirement") or any(
+            lap["wet"] for lap in run.get("laps", [])
+        )
+        evidence = []
+        for prior in entries[eid]["reports"]:
+            if "/FP" not in prior["session"]:
+                continue
+            times = [lap["seconds"] for lap in prior["laps"] if lap["timed"]]
+            peers = [
+                lap["seconds"]
+                for other, row in entries.items()
+                if other != eid and row["category"] == category
+                for report in row["reports"]
+                if report["session"] == prior["session"]
+                for lap in report["laps"]
+                if lap["timed"]
+            ]
+            if times and peers:
+                evidence.append(
+                    (
+                        min(times) / min(peers),
+                        prior["session"],
+                        min(times),
+                        min(peers),
+                        max(peers),
+                    )
+                )
+        best = min(evidence, default=None)
+        # Discretion in this simulation requires an interruption and demonstrated
+        # representative pace in the same class and practice session.
+        supported = best and (
+            best[0] <= 1.07 if stage["series"] == "f1" else best[2] <= best[4]
+        )
+        decisions[eid] = dict(
+            status="admitted-at-rear" if interrupted and supported else "not-admitted",
+            reason=referral,
+            interruption=withdrawal
+            or run.get("retirement")
+            or ("wet" if interrupted else None),
+            evidence=best[1] if best else None,
+            seconds=best[2] if best else None,
+            reference_s=best[3] if best else None,
+        )
+    return decisions
 
 
 def grids(series, history):
@@ -247,6 +302,17 @@ def grids(series, history):
             result["R1"] = first
             if "Q2" in grids:
                 result["R2"] = result["Q2"]
+    for heat in history:
+        grid = heat["stage"]["grid"]
+        grants = [
+            (r["seconds"], eid)
+            for eid, r in heat.get("stewards", {}).items()
+            if r["status"] == "admitted-at-rear"
+        ]
+        if grants:
+            result[grid].extend(
+                eid for _, eid in sorted(grants) if eid not in result[grid]
+            )
     if series == "wec":
         result["race"] = result.get("Hypercar", []) + result.get("LMGT3", [])
     return result

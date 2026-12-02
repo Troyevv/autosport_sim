@@ -34,6 +34,7 @@ class PitRequest:
     wing: float = 0.0
     bias: float = 0.0
     garage: bool = False
+    cooling: float = 0.0
 
 
 @dataclass(frozen=True)

@@ -578,7 +578,7 @@ void Dynamics::step(Batch &batch) {
         const auto &p = car.spec;
         double water = pavement_.sample(s.cursor, s.d).water;
         if (tick_ % 25 == 0 && !s.sport.serving && s.sport.flag != 6)
-            emergency_service(car, cars_, water, env_.rules.active, tick_, batch);
+            emergency_service(car, cars_, water, env_.rules.active && !p.service.practice_traffic, tick_, batch);
         apply_condition(car);
         st.origin = s.cursor;
         st.initial_v = s.v;

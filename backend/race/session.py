@@ -21,6 +21,7 @@ from .service import (
 )
 from .layouts import VERSION, event_layout, load_layout
 from .vehicles import CORNERS, career_vehicle, compounds
+from .. import components
 from ..catalog import lineup_for
 from ..statistics.models import (
     ChannelBlock,
@@ -253,6 +254,9 @@ class Session:
         )
         if pit_release:
             rules.update(sc=False, vsc=False)
+            if kind == "qualifying":
+                # Race control restores the remaining qualifying window on a red restart.
+                rules["suspend_clock"] = True
             for car in field:
                 car["service"]["timed_qualifying"] = kind == "qualifying"
                 if "fitting_window" in car:
@@ -326,19 +330,37 @@ class Session:
         preparation = state.get("race_preparation", {}).get(event_id, {})
         if conditions.get("kind") in {"race", "sprint"} and preparation:
             grids = preparation["grids"]
-            if grid_id is None:
-                if conditions["kind"] == "sprint":
-                    grid_id = "SQ" if event["series"] == "f1" else "sprint"
-                else:
-                    grid_id = {"f1": "Q", "wec": "race", "f2": "Q1", "f3": "Q1"}.get(
-                        event["series"]
-                    )
+            kind = conditions["kind"]
+            default = (
+                {"f1": "SQ", "f2": "sprint", "f3": "sprint"}
+                if kind == "sprint"
+                else {"f1": "Q", "wec": "race", "f2": "Q1", "f3": "Q1"}
+            ).get(event["series"])
+            grid_id = grid_id or default
+            if (default and grid_id != default) or (
+                not default and grid_id not in {"R1", "R2", "R3", "A/B", "A/C", "B/C"}
+            ):
+                raise ValueError("Select the grid for this championship and race")
             if grid_id not in grids or not grids[grid_id]:
                 raise ValueError("Select a published qualifying grid for this race")
             order = grids[grid_id]
             if entries is not None and set(entries) - set(order):
                 raise ValueError("Entry absent from qualifying grid")
-            entries = [eid for eid in order if entries is None or eid in entries]
+            if entries is None:
+                entries = [
+                    eid
+                    for eid in order
+                    if all(
+                        components.serviceable(state, serial)
+                        for serial in components.mounting(state, eid).values()
+                    )
+                ]
+                if not entries:
+                    raise ValueError(
+                        "No technically serviceable entries on the qualifying grid"
+                    )
+            else:
+                entries = [eid for eid in order if eid in entries]
             if not previous_session and preparation.get("previous"):
                 previous_session = cls.resume(preparation["previous"])
                 conditions.setdefault("weekend_start_s", preparation["clock"])
@@ -351,10 +373,18 @@ class Session:
             if prepared:
                 locked = preparation.get("locked", {}).get(entry)
                 if locked and any(
+                    components.mounting(state, entry).get(k) != serial
+                    for k, serial in locked["mounted"].items()
+                    if k != "tyre"
+                ):
+                    raise ValueError("Parc ferme restricts component changes")
+                if locked and any(
                     locked["setup"].get(k) != v for k, v in opt.get("setup", {}).items()
                 ):
                     raise ValueError("Parc ferme restricts setup changes")
-                opt["setup"] = prepared["setup"] | opt.get("setup", {})
+                opt["setup"] = (
+                    locked["setup"] if locked else prepared["setup"]
+                ) | opt.get("setup", {})
             if world["entries"][entry]["championship"] != event["series"]:
                 raise ValueError("Entry is outside event series")
             field.append(
@@ -535,7 +565,7 @@ class Session:
         with self._lock:
             return dict(
                 version=1,
-                physics_revision=8,
+                physics_revision=9,
                 config=deepcopy(self._config),
                 native=self._native.checkpoint(),
             )
@@ -551,6 +581,7 @@ class Session:
             6,
             7,
             8,
+            9,
         }:
             raise ValueError("Unsupported race physics checkpoint")
         if (

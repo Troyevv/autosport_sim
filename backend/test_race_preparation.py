@@ -514,3 +514,250 @@ def test_multiclass_practice_records_one_session_with_two_regulations(career):
             ).fetchone()[0]
             == 2
         )
+
+
+@pytest.mark.parametrize(
+    ("extra", "verdict"),
+    [
+        ({}, "unresolved"),
+        ({"wet": True}, "inconclusive"),
+        ({"set": "spare"}, "inconclusive"),
+    ],
+)
+def test_unconfirmed_trial_orders_physical_rollback(extra, verdict):
+    setup = dict(wing=1.0, bias=0.57, cooling=1.0)
+    changed = dict(setup, cooling=1.04)
+    row = dict(setup=changed, approved=setup, plan={"minutes": 15})
+    before = dict(
+        wet=False,
+        clean=True,
+        timed=True,
+        at=300.0,
+        seconds=95.0,
+        driver="crew",
+        compound="slick",
+        fuel=10.0,
+        asphalt=25.0,
+        traffic=0.0,
+        setup=setup,
+        set="first",
+        surface_c=75.0,
+        manifest={"tyre": "first"},
+        session="fp",
+    )
+    after = before | dict(at=590.0, seconds=95.05, setup=changed) | extra
+    run = dict(
+        before=before,
+        trial=changed,
+        mode="verify",
+        deadline=640,
+        times=[],
+        laps=[before],
+        tyre_trial=None,
+    )
+    job = preparation.classify_lap(
+        row, run, after, {"kind": "practice", "seconds": 640}, 590, {}, "car"
+    )
+    assert run["decision"] == verdict and job.garage and job.cooling == 1.0
+    assert row["approved"] == setup and row["experiments"][-1]["verdict"] == verdict
+
+
+def test_repeated_timed_laps_and_sector_rain_change_the_programme():
+    from .race import qualifying_strategy as strategy
+
+    sets = [dict(serial="slick", compound="C3"), dict(serial="rain", compound="wet")]
+    lap = dict(
+        at=300,
+        seconds=90,
+        timed=True,
+        clean=True,
+        lap=3,
+        fuel=12,
+        fuel_used=1.2,
+        compound="C3",
+        set="slick",
+        tyre_wear=0.2,
+        traffic=0.25,
+        wet=False,
+    )
+    times = {
+        "car": [[90000000 + i, 100 + i] for i in range(3)],
+        "rival": [[88000000, 120]],
+    }
+    run = dict(
+        deadline=1000,
+        times=times["car"],
+        laps=[lap],
+        forecast={"rain_low_mm_h": 0},
+        sets=sets,
+        mode="baseline",
+    )
+    assert strategy.pit_wall(run, {"advance": 1}, times, "car", lap) is None
+    assert (
+        run["strategy"][-1]["rank"] == 2 and run["strategy"][-1]["reason"] == "make-gap"
+    )
+    job = strategy.pit_wall(run, {"advance": 1}, times, "car", lap | {"fuel": 1.5})
+    assert job.garage
+    run["weather_readings"] = [[50 * i, 1.0, 0] for i in range(20)]
+    assert strategy.weather_set(run) == "rain"
+    run["weather_readings"] = [[50 * i, 0.0, 1] for i in range(25)]
+    assert strategy.weather_set(run) is None
+    run["weather_readings"] = [[50 * i, 0.0, 1] for i in range(100)]
+    assert strategy.weather_set(run) == "slick"
+
+
+def test_stewards_require_independent_evidence_and_never_award_a_lap():
+    stage = qualifying.stage("Q1", 18, grid="Q", advance=15) | {"series": "f1"}
+
+    def entrant(seconds):
+        return dict(
+            category="F1",
+            reports=[
+                dict(session="round/FP3", laps=[dict(timed=True, seconds=seconds)])
+            ],
+        )
+
+    entries = {"a": entrant(100), "b": entrant(103), "c": entrant(131)}
+    runs = {eid: {"retirement": "puncture", "laps": []} for eid in entries}
+    refs = {"b": "no-time", "c": "no-time"}
+    decisions = qualifying.stewards(stage, refs, entries, runs)
+    assert (
+        decisions["b"]["status"] == "admitted-at-rear"
+        and decisions["b"]["evidence"] == "round/FP3"
+    )
+    assert decisions["c"]["status"] == "not-admitted"
+    heat = dict(
+        stage=stage,
+        order=qualifying.classify({"a": [[100000000, 110000000]], "b": [], "c": []}),
+        admission_review=refs,
+        stewards=decisions,
+    )
+    assert qualifying.grids("f1", [heat])["Q"] == ["a", "b"]
+    assert qualifying.admitted(stage | {"name": "Q2"}, entries, heat) == ["a"]
+    assert heat["order"][1]["times"] == []
+    withdrawn = stage | {"withdrawals": {"c": "chassis"}}
+    refs = qualifying.admission_review(withdrawn, heat["order"][:1], False)
+    ruling = qualifying.stewards(withdrawn, refs, entries, {})["c"]
+    assert ruling["reason"] == "did-not-start" and ruling["status"] == "not-admitted"
+    assert ruling["interruption"] == "chassis"
+
+
+def test_engineer_uses_comparable_signed_experiments_and_cooling():
+    from .race import practice_engineering as eng
+
+    brief = dict(
+        engineer="e", mechanic="m", competence=100, crew={"p": {"preference": 50}}
+    )
+    obs = dict(
+        feedback=dict(driver="p", preference=50, quality=100, balance=0.13),
+        straight_fraction=0.25,
+        brake_lock=0.015,
+        session="fp",
+        lap=4,
+        compound="C3",
+        driver="p",
+        manifest={"engine": "new"},
+        coolant=92,
+    )
+    setup = eng.SETUP_DEFAULTS
+    history = [
+        dict(
+            axis="bias",
+            driver="p",
+            compound="C3",
+            verdict="better",
+            delta_s=-0.8,
+            manifest={"engine": "new"},
+            **{"from": 0.57, "to": 0.59},
+        )
+    ]
+    assert (
+        eng.hypothesis(brief, setup, obs, {"priority": "pace"}, history)["bias"] > 0.57
+    )
+    assert (
+        eng.hypothesis(
+            brief,
+            setup,
+            obs | {"manifest": {"engine": "old"}},
+            {"priority": "pace"},
+            history,
+        )["wing"]
+        > 1.0
+    )
+    assert (
+        eng.hypothesis(brief, setup, obs | {"coolant": 117}, {"priority": "pace"})[
+            "cooling"
+        ]
+        > 1.0
+    )
+
+
+def test_boundary_rolls_back_old_unverified_setup_before_pit_release(career):
+    _, state, world, event = career
+    eid = "f1-4"
+    weekend = preparation.prepare(state, world, event, "auto", entries=[eid])
+    car = weekend["entries"][eid]
+    original = dict(car["setup"])
+    fitted = original | {"cooling": 1.08}
+    car["setup"] = fitted
+    car["reports"].append(
+        dict(
+            session="previous/FP",
+            decision="unresolved",
+            hypothesis=fitted,
+            laps=[dict(clean=True, setup=original)],
+        )
+    )
+    preparation.run_session(state, world, weekend, 5)
+    assert car["approved"] == car["setup"] == original
+    assert car["jobs"][-1]["status"] == "rollback-before-release"
+    assert car["jobs"][-1]["seconds"] == 35
+    assert not weekend["locked"]
+    cfg = weekend["active"]["checkpoint"]["config"]["field"][0]
+    assert cfg["fitting_window"] == [0, 35]
+
+
+def test_race_admission_skips_unserviceable_sporting_qualifier(career):
+    _, state, world, event = career
+    field = ["f1-4", "f1-1"]
+    weekend = preparation.prepare(state, world, event, "auto", entries=field)
+    weekend["grids"]["Q"] = field
+    serial = components.mounting(state, field[0])["chassis"]
+    state["components"]["condition"][serial] = components.condition(state, serial) | {
+        "damaged": True
+    }
+    race = Session.for_event(state, MONZA, kind="race")
+    assert [car["entry"] for car in race.checkpoint()["config"]["field"]] == [field[1]]
+    assert weekend["grids"]["Q"] == field
+    with pytest.raises((RuleError, ValueError)):
+        Session.for_event(state, MONZA, [field[0]], kind="race")
+    with pytest.raises(ValueError, match="championship and race"):
+        Session.for_event(state, MONZA, grid_id="SQ", kind="race")
+
+
+def test_driver_remembers_reported_corner_after_json_resume():
+    from .race.vehicles import opening_vehicle
+
+    eid = "f1-4"
+    session = Session(
+        "monza:gp",
+        [opening_vehicle(eid)],
+        kind="qualifying",
+        pit_release=True,
+        seed=10,
+        water_mm=2,
+        weather={},
+    )
+    for _ in range(160):
+        batch = session.advance(250, sample_every=250)
+        if any(
+            event["kind"] == "investigation" and event["cause"] == "track-limits"
+            for event in batch["events"]
+        ):
+            break
+    saved = session.checkpoint()
+    notes = saved["native"]["states"][eid]["sport"]["corner_entry_speeds"]
+    assert notes and any(notes)
+    restored = Session.resume(json.loads(json.dumps(saved)))
+    assert restored.advance(250) == session.advance(250)
+    assert restored.checkpoint() == session.checkpoint()
