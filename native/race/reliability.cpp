@@ -51,6 +51,13 @@ void fail(Vehicle &car, Slot slot, const char *cause, double time, Batch &batch)
     }
 }
 } // namespace
+void reserve_next_failure(State &s, Slot slot) {
+    auto &part = s.parts[slot];
+    // A consumed exponential threshold denotes an event, not restored life.
+    // Book the next arrival at failure time; subsequent repairs never draw RNG.
+    if (part.failed && part.hazard_left <= 0 && part.wear < 1 && slot != tyre_set)
+        part.hazard_left = -std::log(service_draw(s.stop));
+}
 void init_service(Vehicle &car, const Conditions &env) {
     car.nominal = std::make_shared<const Spec>(car.spec);
     auto &s = car.state;
@@ -66,6 +73,7 @@ void init_service(Vehicle &car, const Conditions &env) {
         if (!(fit.life > 0))
             throw std::invalid_argument("invalid component service life");
         s.parts[i] = fit.initial;
+        reserve_next_failure(s, static_cast<Slot>(i));
         if (s.parts[i].failed && critical(static_cast<Slot>(i)))
             s.retired = true;
         if (s.parts[i].hazard_left == 0 && !s.parts[i].failed)
@@ -263,7 +271,8 @@ void update_parts(Vehicle &car, double travel, const Conditions &env, double tim
                  : part.damage > .1 ? "impact-fatigue"
                                     : "load-fatigue",
                  time, batch);
-            part.hazard_left = 0;
+            part.hazard_left = std::max(0., part.hazard_left);
+            reserve_next_failure(s, slot);
         } else if (!part.diagnosed && (part.damage >= .12 || hot > .3 || part.wear > .8)) {
             part.diagnosed = true;
             technical(car, slot, "component-warning",

@@ -531,6 +531,17 @@ State decode(const py::dict &data, const Vehicle &car, int version) {
     }
     x.command = command(data["command"].cast<py::dict>());
     x.tyres = tyres(data);
+    if (version < 3) {
+        auto &rubber = x.parts[tyre_set];
+        rubber.temperature = rubber.wear = 0.;
+        for (const auto &wheel : x.tyres) {
+            rubber.temperature += .25 * wheel.core;
+            rubber.wear = std::max(rubber.wear, wheel.wear);
+        }
+    }
+    if (version == 3)
+        for (int i = 0; i < slot_count; ++i)
+            reserve_next_failure(x, static_cast<Slot>(i));
     return x;
 }
 #undef READ
@@ -622,7 +633,7 @@ void bind_dynamics(py::module_ &m) {
                      row["command"] = encode(o.command);
                      orders.append(row);
                  }
-                 data["version"] = 3;
+                 data["version"] = 4;
                  data["tick"] = d.tick();
                  data["states"] = states;
                  data["queue"] = orders;
@@ -630,15 +641,23 @@ void bind_dynamics(py::module_ &m) {
              })
         .def("restore", [](Dynamics &d, const py::dict &checkpoint) {
             int version = checkpoint["version"].cast<int>();
-            if (version < 1 || version > 3)
+            if (version < 1 || version > 4)
                 throw std::invalid_argument("unsupported dynamics checkpoint");
             std::vector<State> states;
             auto saved = checkpoint["states"].cast<py::dict>();
+            auto tick = checkpoint["tick"].cast<std::int64_t>();
             if (saved.size() != d.cars().size())
                 throw std::invalid_argument("checkpoint field mismatch");
             for (const auto &c : d.cars())
                 states.push_back(decode(saved[py::str(c.spec.id)].cast<py::dict>(), c, version));
-            d.restore(checkpoint["tick"].cast<std::int64_t>(), std::move(states),
-                      queue(checkpoint["queue"].cast<py::list>()));
+            if (version == 3)
+                for (auto &s : states)
+                    if (s.retired)
+                        cancel_retired_stop(s, tick);
+                    else if (s.stop.phase == Phase::working && tick > s.stop.started)
+                        s.stop.crew_fatigue = std::min(
+                            1., s.stop.crew_fatigue +
+                                    (double(tick) - double(s.stop.started) - 1.) * dt / 600.);
+            d.restore(tick, std::move(states), queue(checkpoint["queue"].cast<py::list>()));
         });
 }

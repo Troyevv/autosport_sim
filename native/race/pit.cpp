@@ -34,7 +34,10 @@ Event &report(Vehicle &car, const char *kind, std::int64_t tick, Batch &batch,
 double repair_work(const State &s, int i) {
     // At the box the crew can patch bodywork, resecure mounts or repair a leak;
     // a broken load-bearing structure or powertrain has already retired.
-    return i == tyre_set ? 0. : s.parts[i].damage * (i == wing ? 10 : i == cooling ? 35 : 60);
+    return i == tyre_set || s.parts[i].wear >= 1. ? 0.
+                                                  : s.parts[i].damage * (i == wing      ? 10
+                                                                         : i == cooling ? 35
+                                                                                        : 60);
 }
 void start_work(Vehicle &car, std::int64_t tick, Batch &batch) {
     auto &s = car.state;
@@ -89,13 +92,9 @@ void work(Vehicle &car, std::int64_t tick, Batch &batch) {
                 continue;
             auto &part = s.parts[i];
             // Abrasion and fatigue life cannot be recovered by repairing impact damage.
-            if (part.wear >= 1.)
-                continue;
             part.damage = 0;
             part.failed = false;
             part.diagnosed = part.wear > .8;
-            if (part.hazard_left <= 0)
-                part.hazard_left = -std::log(service_draw(stop));
             auto &e = report(car, "component-repair", tick, batch, "pit-repair");
             e.slot = slots[i];
             e.measures = {{"distance_m", part.distance}, {"wear", part.wear}};
@@ -123,13 +122,16 @@ void work(Vehicle &car, std::int64_t tick, Batch &batch) {
     }
     if (jobs.fuel > 0 && tick > stop.fuel_from && tick <= stop.fuel_until) {
         double transferred =
-            jobs.fuel * double(tick - stop.fuel_from) / (stop.fuel_until - stop.fuel_from);
+            tick == stop.fuel_until
+                ? jobs.fuel
+                : jobs.fuel * (double(tick - stop.fuel_from) / (stop.fuel_until - stop.fuel_from));
         s.fuel += transferred - stop.fuel_added;
         stop.fuel_added = transferred;
     }
     if (!jobs.driver.empty() && tick == stop.driver_at) {
         int position = s.mind.position;
         s.resting[stop.driver] = s.mind;
+        s.resting[stop.driver].sense_time = tick * dt; // actual start of rest
         stop.driver = driver_index(cfg, jobs.driver);
         car.spec.driver = cfg.drivers[stop.driver];
         s.mind = {};
@@ -142,6 +144,8 @@ void work(Vehicle &car, std::int64_t tick, Batch &batch) {
             s.mind.confidence = old.confidence;
             s.mind.attention = old.attention;
             s.mind.composure = old.composure;
+            s.mind.tension = old.tension;
+            s.mind.grip_estimate = old.grip_estimate;
             s.mind.familiarity = old.familiarity;
             s.mind.fatigue = std::max(0., old.fatigue - (tick * dt - old.sense_time) / 14400.);
             s.resting.erase(it);
@@ -154,7 +158,6 @@ void work(Vehicle &car, std::int64_t tick, Batch &batch) {
     if (tick < stop.end)
         return;
     stop.service_s = (tick - stop.started) * dt;
-    stop.crew_fatigue = unit(stop.crew_fatigue + stop.service_s / 600.);
     stop.phase = Phase::release;
     apply_condition(car);
     report(car, "pit-service-end", tick, batch).measures = {{"service_s", stop.service_s},
@@ -465,9 +468,19 @@ Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle>
     }
     return steer_to(track, car, target, speed, look);
 }
+void cancel_retired_stop(State &s, std::int64_t tick) {
+    auto &stop = s.stop;
+    if (stop.phase == Phase::working)
+        stop.service_s = (std::min(tick, stop.end) - stop.started) * dt;
+    stop.phase = s.cursor.road == Road::pit ? Phase::stranded : Phase::track;
+    stop.jobs = {};
+    stop.fuel_added = 0.;
+}
 void pit_progress(const Track &track, Vehicle &car, Cursor from, std::int64_t tick, Batch &batch) {
     auto &s = car.state;
     auto &stop = s.stop;
+    if (s.retired)
+        return;
     double length = track.ribbon(Road::circuit).length();
     auto passage = [&](double before, double after) {
         return (tick - 1 + before / std::max(1e-12, before + after)) * dt;
@@ -544,7 +557,8 @@ void validate_service(const Vehicle &car, const State &s, std::int64_t tick) {
     for (auto &part : s.parts)
         valid_part(part);
     require(s.cursor.road == Road::pit || s.cursor.road == Road::circuit, "invalid road");
-    require(stop.phase >= Phase::track && stop.phase <= Phase::outbound &&
+    require(stop.phase >= Phase::track && stop.phase <= Phase::stranded &&
+                (stop.phase != Phase::stranded || s.retired) &&
                 (s.cursor.road == Road::pit) == (stop.phase >= Phase::inbound),
             "inconsistent pit phase");
     require(stop.driver >= 0 && size_t(stop.driver) < std::max(size_t(1), cfg.drivers.size()) &&
@@ -562,16 +576,28 @@ void validate_service(const Vehicle &car, const State &s, std::int64_t tick) {
     if (stop.phase == Phase::working) {
         for (auto deadline : {stop.driver_at, stop.wheels_at, stop.repair_at})
             require(deadline >= stop.started && deadline <= stop.end, "invalid work deadline");
-        if (stop.jobs.fuel > 0)
+        if (!stop.jobs.tyres.empty())
+            require((stop.mounted == set_index(cfg, stop.jobs.tyres)) == (stop.wheels_at < tick),
+                    "tyre identity disagrees with work deadline");
+        if (!stop.jobs.driver.empty())
+            require((stop.driver == driver_index(cfg, stop.jobs.driver)) == (stop.driver_at < tick),
+                    "driver identity disagrees with handover deadline");
+        if (stop.jobs.fuel > 0) {
             require(stop.fuel_from >= stop.started && stop.fuel_until > stop.fuel_from &&
                         stop.fuel_until <= stop.end,
                     "invalid fuel interval");
+            double progress = std::clamp(
+                double(tick - 1 - stop.fuel_from) / (stop.fuel_until - stop.fuel_from), 0., 1.);
+            require(std::abs(stop.jobs.fuel * progress - stop.fuel_added) < 1e-9,
+                    "fuel delivery disagrees with work clock");
+        }
     }
     require(stop.entry_time >= 0 && stop.entry_time <= tick * dt && stop.clean_entry >= -1 &&
                 stop.clean_entry <= tick * dt && stop.clean_transit >= -1 &&
                 stop.clean_transit <= tick * dt,
             "invalid pit reference time");
-    require(stop.jobs.box == (stop.phase != Phase::track), "missing service order");
+    require(stop.jobs.box == (stop.phase != Phase::track && stop.phase != Phase::stranded),
+            "missing service order");
     validate_jobs(car, stop.jobs);
     for (auto &[idx, part] : s.removed_parts) {
         require(idx >= 0 && size_t(idx) < cfg.sets.size() && idx != stop.mounted,

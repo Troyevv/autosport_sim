@@ -308,6 +308,7 @@ Dynamics::Dynamics(const Track &track, Conditions env, std::vector<std::pair<Spe
             }
         }
         validate_service(cars_.back(), cars_.back().state, 0);
+        crews_[cfg.team.empty() ? car.spec.id : cfg.team].push_back(cars_.size() - 1);
     }
     require(track.overlaps(bodies).empty(), "overlapping grid envelopes");
     // Unwrap the occupied grid arc across zero, independent of entry order.
@@ -468,6 +469,19 @@ void Dynamics::step(Batch &batch) {
             }
         }
     }
+    // Every member of a shared crew observes the same clock, even mid-job.
+    for (const auto &[team, indices] : crews_) {
+        double previous = 0.;
+        bool working = false;
+        for (auto i : indices) {
+            const auto &s = cars_[i].state;
+            previous = std::max(previous, s.stop.crew_fatigue);
+            working |= !s.retired && s.stop.phase == Phase::working;
+        }
+        double updated = std::clamp(previous + (working ? dt / 600. : -dt / 7200.), 0., 1.);
+        for (auto i : indices)
+            cars_[i].state.stop.crew_fatigue = updated;
+    }
     std::vector<Step> steps(cars_.size());
     for (size_t i = 0; i < cars_.size(); ++i) {
         auto &car = cars_[i];
@@ -477,8 +491,6 @@ void Dynamics::step(Batch &batch) {
         if (tick_ % 25 == 0)
             emergency_service(car, cars_, env_.water_mm, tick_, batch);
         apply_condition(car);
-        if (s.stop.phase != Phase::working)
-            car.state.stop.crew_fatigue = std::max(0., s.stop.crew_fatigue - dt / 7200.);
         st.origin = s.cursor;
         st.initial_v = s.v;
         st.initial_distance = s.distance;
@@ -531,11 +543,6 @@ void Dynamics::step(Batch &batch) {
                                          (1. + (1. - mate.spec.service.cohesion) * 2.) / dt)));
             }
         }
-        if (previous == Phase::working && s.stop.phase != previous)
-            for (auto &mate : cars_)
-                if (&mate != &car && mate.spec.service.team == p.service.team)
-                    mate.state.stop.crew_fatigue =
-                        std::max(mate.state.stop.crew_fatigue, s.stop.crew_fatigue);
         double limit = s.command.load_limit;
         if (s.command.automatic && (s.parts[engine].diagnosed || s.parts[cooling].diagnosed))
             limit = std::min(limit, .75);
@@ -630,6 +637,8 @@ void Dynamics::step(Batch &batch) {
         cool_removed_sets(car, env_);
         update_parts(car, std::max(0., s.distance - st.initial_distance), env_, (tick_ + 1) * dt,
                      batch);
+        if (s.retired)
+            cancel_retired_stop(s, tick_ + 1);
         auto &mind = s.mind;
         if (mind.launch_pending && (mind.rolling || s.v > .01)) {
             const char *kind = tick_ < mind.green_tick ? "false-start"

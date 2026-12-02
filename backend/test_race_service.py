@@ -59,7 +59,7 @@ def test_wing_damage_changes_forces_and_lap_then_repair_preserves_life():
     sim = scheduled(MONZA, [car], [PitRequest(repair=True)])
     cp = saved(sim)
     wing = cp["native"]["states"]["f1-1"]["parts"]["rear-wing"]
-    wing.update(wear=0.22, damage=0.55, distance=1250000)
+    wing.update(wear=0.22, damage=0.55, distance=1250000, hazard_left=0.03)
     sim = Session.resume(cp)
     b = sim.advance(3500, sample_every=5)
     repair = next(
@@ -70,6 +70,7 @@ def test_wing_damage_changes_forces_and_lap_then_repair_preserves_life():
     assert repair["measurements"]["distance_m"] > wing["distance"]
     fitted = sim.component_states()[car["components"]["rear-wing"]["instance"]]["state"]
     assert fitted["wear"] >= wing["wear"] and fitted["damage"] == 0
+    assert 0 < fitted["hazard_left"] < wing["hazard_left"]
 
 
 def test_contact_severity_and_component_identity():
@@ -446,7 +447,12 @@ def test_career_commit_is_atomic_idempotent_and_restores_used_stock(
         spare = next(iter(car["spares"]))
         car["spares"][spare]["compound"] = "wet"
         sim = scheduled(MONZA, [car], [PitRequest(tyres=spare)])
-        sim.advance(3500, sample_every=0)
+        for _ in range(100):
+            if any(
+                e["kind"] == "pit-service-end"
+                for e in sim.advance(50, sample_every=0)["events"]
+            ):
+                break
         stale = deepcopy(career)
         stale["components"]["condition"][spare] = dict(
             distance_m=300, wear_ppm=700, damaged=False
@@ -456,6 +462,11 @@ def test_career_commit_is_atomic_idempotent_and_restores_used_stock(
             sim.apply_service(stale, "p1-monza")
         assert stale["components"] == before
         sim.apply_service(career, "p1-monza")
+        crew_after = state(sim, entry)["stop"]["crew_fatigue"]
+        assert crew_after > car["mechanics"]["fatigue"]
+        assert car["staff_basis"]
+        for worker in car["staff_basis"]:
+            assert career["components"]["race_staff"][worker]["session"] == "p1-monza"
         committed = deepcopy(career["components"])
         sim.apply_service(career, "p1-monza")
         assert career["components"] == committed
@@ -487,6 +498,7 @@ def test_career_commit_is_atomic_idempotent_and_restores_used_stock(
         assert components.mounting(career, entry)["tyre"] == spare
         next_car = career_vehicle(career, entry)
         assert next_car["compound"] == "wet"
+        assert next_car["mechanics"]["fatigue"] == pytest.approx(crew_after)
         follow = Session(MONZA, [next_car])
         assert follow.tyre_sets()[spare] == sim.tyre_sets()[spare]
         for serial, part in follow.component_states().items():
@@ -541,3 +553,423 @@ def test_npc_boxes_for_a_puncture_and_rejects_corrupt_checkpoints():
     broken["native"]["states"]["f1-1"]["parts"]["engine"]["temperature"] = float("nan")
     with pytest.raises(ValueError):
         Session.resume(broken)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_pre_service_checkpoint_preserves_measured_wheel_condition(version):
+    car = inbound()
+    sim = Session(MONZA, [car])
+    sim.advance(300, sample_every=0)
+    cp = saved(sim)
+    cp["physics_revision"] = version
+    cp["native"]["version"] = version
+    vehicle = cp["config"]["field"][0]
+    for key in ("service", "condition", "life_m", "spares", "mechanics", "crew"):
+        vehicle.pop(key, None)
+    old = cp["native"]["states"]["f1-1"]
+    for key in (
+        "parts",
+        "stop",
+        "removed",
+        "resting",
+        "technical_sequence",
+        "retired",
+        "road",
+    ):
+        old.pop(key)
+    if version == 1:
+        old.pop("driver_state")
+        vehicle.pop("driver", None)
+    for i, w in enumerate(old["tyres"]):
+        w.update(wear=0.24 + 0.03 * i, core=79 + i)
+    migrated = Session.resume(cp)
+    s = state(migrated, "f1-1")
+    assert s["tyres"] == old["tyres"]
+    assert s["parts"]["tyre"]["wear"] == max(w["wear"] for w in old["tyres"])
+    assert s["parts"]["tyre"]["temperature"] == 80.5
+    assert s["parts"]["engine"]["distance"] == s["distance"]
+    assert migrated.advance(300, sample_every=5) == Session.resume(
+        saved(Session.resume(cp))
+    ).advance(300, sample_every=5)
+
+
+def test_stochastic_failure_reserves_next_event_before_pit_repair():
+    car = inbound()
+    cp = saved(Session(MONZA, [car], seed=27))
+    part = cp["native"]["states"]["f1-1"]["parts"]["rear-wing"]
+    part.update(wear=0.72, hazard_left=1e-12, distance=195000.0)
+    sim = Session.resume(cp)
+    b = sim.advance(1, sample_every=0)
+    assert one(b, "component-failure")["slot"] == "rear-wing"
+    failed = state(sim, "f1-1")["parts"]["rear-wing"]
+    assert failed["failed"] and failed["hazard_left"] > 0
+    sim.schedule([(1, "f1-1", Command(service=PitRequest(repair=True)))])
+    for _ in range(110):
+        events = sim.advance(25, sample_every=0)["events"]
+        if any(ev["kind"] == "pit-service-start" for ev in events):
+            break
+    before = saved(sim)
+    st = before["native"]["states"]["f1-1"]
+    assert st["stop"]["phase"] == 3
+    sim.advance(st["stop"]["repair_at"] + 1 - before["native"]["tick"], sample_every=0)
+    after = state(sim, "f1-1")
+    wing = after["parts"]["rear-wing"]
+    assert not wing["failed"] and wing["damage"] == 0
+    assert wing["wear"] >= failed["wear"] and wing["distance"] >= failed["distance"]
+    assert (
+        wing["hazard_left"] == pytest.approx(failed["hazard_left"], rel=0, abs=1e-8)
+        and after["stop"]["rng"] == st["stop"]["rng"]
+    )
+    # Old v3 stored zero after a consumed threshold. Its renewal is migrated once.
+    before["native"]["version"] = 3
+    before["physics_revision"] = 4
+    st["parts"]["rear-wing"]["hazard_left"] = 0
+    old = Session.resume(before)
+    armed = state(old, "f1-1")["parts"]["rear-wing"]["hazard_left"]
+    assert (
+        armed > 0
+        and state(Session.resume(saved(old)), "f1-1")["parts"]["rear-wing"][
+            "hazard_left"
+        ]
+        == armed
+    )
+
+
+def test_inventory_usage_preserves_partial_damage_and_repair_history(
+    tmp_path, monkeypatch
+):
+    from . import components, storage
+    from .catalog import lineup_for
+    from .race.vehicles import career_vehicle
+    from .test_career import create
+
+    monkeypatch.setenv("AUTOSPORT_DATA_DIR", str(tmp_path))
+    cid = create()["id"]
+    eid = "f1-4"
+    with storage.transaction(write=True) as db:
+        c = storage.checkpoint(db, cid)
+        v = career_vehicle(c, eid)
+        serial = v["components"]["rear-wing"]["instance"]
+        components.apply_usage(
+            c,
+            lineup_for(c),
+            components.Usage(
+                entry=eid,
+                instance=serial,
+                reference="legacy-log",
+                distance_m=8000,
+                wear_ppm=175000,
+                damaged=False,
+            ),
+        )
+        assert "race_stock" not in c["components"]
+        v = career_vehicle(c, eid)
+        cp = saved(Session(MONZA, [v]))
+        legacy = cp["native"]["states"][eid]["parts"]["rear-wing"]
+        assert (legacy["distance"], legacy["wear"], legacy["damage"]) == (
+            8000.0,
+            0.175,
+            0.0,
+        )
+        part = cp["native"]["states"][eid]["parts"]["rear-wing"]
+        part.update(
+            distance=10000.37,
+            wear=0.43210987,
+            temperature=49.5,
+            damage=0.38,
+            hazard_left=0.0023,
+            diagnosed=True,
+        )
+        sim = Session.resume(cp)
+        sim.apply_service(c, "first")
+        fit = components.mounting(c, eid)
+        world = lineup_for(c)
+        for idx, iid in enumerate((serial, fit["tyre"])):
+            usage = components.Usage(
+                entry=eid,
+                instance=iid,
+                reference=f"bench-{idx}",
+                distance_m=279,
+                wear_ppm=987,
+                damaged=False,
+            )
+            components.apply_usage(c, world, usage)
+            components.apply_usage(c, world, usage)
+        # Physically remove the wing to the team stockroom, then refit the same serial.
+        spare = next(
+            iid
+            for iid in components.stockroom(c, world, world["entries"][eid])
+            if components.spec(c, iid)["slot"] == "rear-wing"
+        )
+        for iid in (spare, serial):
+            components.install(
+                c, world, components.Install(entry=eid, instance=iid), v["org"]
+            )
+        storage.store(db, cid, c)
+    with storage.transaction(write=True) as db:
+        c = storage.checkpoint(db, cid)
+        sim = Session(MONZA, [career_vehicle(c, eid)], seed=42)
+        loaded = state(sim, eid)
+        expected = dict(
+            part, distance=part["distance"] + 279, wear=part["wear"] + 0.000987
+        )
+        assert loaded["parts"]["rear-wing"] == expected
+        assert loaded["parts"]["tyre"]["wear"] == max(
+            w["wear"] for w in loaded["tyres"]
+        )
+        # The workshop can repair a partially damaged serial even when the old
+        # warehouse summary's binary out-of-service flag was already false.
+        components.repair_condition(c, serial)
+        with pytest.raises(ValueError, match="condition changed"):
+            sim.apply_service(c, "stale")
+        repaired = state(Session(MONZA, [career_vehicle(c, eid)]), eid)["parts"][
+            "rear-wing"
+        ]
+        assert repaired == dict(expected, damage=0.0, failed=False, diagnosed=False)
+        components.apply_usage(
+            c,
+            lineup_for(c),
+            components.Usage(
+                entry=eid,
+                instance=serial,
+                reference="end-of-life",
+                distance_m=1,
+                wear_ppm=10**6,
+                damaged=True,
+            ),
+        )
+        components.repair_condition(c, serial)
+        assert not components.serviceable(c, serial)
+        with pytest.raises(ValueError, match="Ineligible fitted serial"):
+            career_vehicle(c, eid)
+
+
+def test_all_pit_phases_and_partial_jobs_survive_checkpoint():
+    layout = "circuit-de-la-sarthe:24h"
+    car = inbound("wec-5", layout)
+    key = car["entry"]
+    cp = saved(
+        scheduled(
+            layout,
+            [car],
+            [
+                PitRequest(
+                    tyres=next(iter(car["spares"])),
+                    driver=car["crew"][1]["id"],
+                    fuel=31.149,
+                    repair=True,
+                )
+            ],
+        )
+    )
+    cp["native"]["states"][key]["parts"]["rear-wing"]["damage"] = 0.65
+    sim = Session.resume(cp)
+    checkpoints = {"queued": cp}
+    events = []
+    for _ in range(700):
+        batch = sim.advance(10, sample_every=0)
+        events += batch["events"]
+        c = saved(sim)
+        st = c["native"]["states"][key]
+        stop = st["stop"]
+        phase = stop["phase"]
+        if phase in (1, 2, 5):
+            checkpoints.setdefault(str(phase), c)
+        if phase == 3:
+            checkpoints.setdefault("at-box", c)
+            if 0 < stop["fuel_added"] < stop["jobs"]["fuel"]:
+                checkpoints.setdefault("pumping", c)
+            if stop["driver"]:
+                checkpoints.setdefault("handover", c)
+            if stop["mounted"] and st["parts"]["rear-wing"]["damage"]:
+                checkpoints.setdefault("wheels-done", c)
+        if phase == 0 and any(e["kind"] == "pit-exit" for e in events):
+            checkpoints["exited"] = c
+            break
+    assert set(checkpoints) == {
+        "queued",
+        "1",
+        "2",
+        "5",
+        "at-box",
+        "pumping",
+        "handover",
+        "wheels-done",
+        "exited",
+    }
+    # Compare with an uninterrupted run from admission, not two copies of the same point.
+    for c in checkpoints.values():
+        uninterrupted = Session.resume(cp)
+        uninterrupted.advance(c["native"]["tick"], sample_every=0)
+        clone = Session.resume(c)
+        n = checkpoints["exited"]["native"]["tick"] + 100 - c["native"]["tick"]
+        assert clone.advance(n, sample_every=13) == uninterrupted.advance(
+            n, sample_every=13
+        )
+        assert saved(clone) == saved(uninterrupted)
+    broken = deepcopy(checkpoints["pumping"])
+    broken["native"]["states"][key]["stop"]["fuel_added"] += 0.01
+    with pytest.raises(ValueError, match="delivery"):
+        Session.resume(broken)
+
+
+def test_two_hours_of_repeated_wec_service_and_returning_drivers():
+    layout = "circuit-de-la-sarthe:24h"
+    car = inbound("wec-5", layout)
+    key = car["entry"]
+    sim = Session(layout, [car], seed=27)
+    tank = saved(sim)["config"]["field"][0]["service"]["tank"]
+    spare = next(iter(car["spares"]))
+    visits = []
+    prev = None
+    for stint in range(15):
+        cp = saved(sim)
+        st = cp["native"]["states"][key]
+        stop = st["stop"]
+        assert stop["phase"] == 0 and not st["retired"]
+        order = PitRequest(
+            tyres=car["tyre_set"] if stop["mounted"] else spare,
+            driver=car["crew"][0 if stop["driver"] else 1]["id"],
+            repair=True,
+            fuel=max(0.0, 0.8 * tank - st["fuel"]),
+        )
+        sim.schedule([(cp["native"]["tick"], key, Command(service=order))])
+        clone = Session.resume(saved(sim))
+        logs = sim.advance(24000, sample_every=200)
+        assert logs == clone.advance(24000, sample_every=200)
+        assert saved(sim) == saved(clone)
+        end = one(logs, "pit-service-end")
+        wheel = one(logs, "tyre-change")
+        driver = one(logs, "driver-change")
+        assert end["measurements"]["fuel_added_kg"] == order.fuel
+        assert wheel["set_index"] == driver["driver_index"] == 1 - stint % 2
+        visits.append(one(logs, "pit-exit")["time_s"])
+        resting = state(sim, key)["resting"][str(stint % 2)]
+        assert resting["sense_time"] == driver["time_s"]
+        parts = sim.component_states()
+        if prev is not None:
+            for serial, p in parts.items():
+                a, b = prev[serial]["state"], p["state"]
+                assert b["distance"] >= a["distance"] and b["wear"] >= a["wear"]
+                assert 0 < b["hazard_left"] <= a["hazard_left"]
+        prev = parts
+    last = state(sim, key)
+    assert len(set(visits)) == 15 and last["completed_laps"] > 10
+    assert len(sim.tyre_sets()) == 2
+    assert sum(
+        p["state"]["distance"]
+        for serial, p in prev.items()
+        if serial in sim.tyre_sets()
+    ) == pytest.approx(last["distance"])
+
+
+def test_three_cars_share_one_crew_while_work_is_in_progress():
+    cars = [
+        inbound(e, gap=80 + i * 13) for i, e in enumerate(("f1-1", "f1-30", "f1-4"))
+    ]
+    for c in cars:
+        c["entrant"] = "single-test-bay"
+        c["mechanics"]["fatigue"] = 0.13
+    sim = scheduled(MONZA, cars, [PitRequest(repair=True)] * 3)
+    cp = saved(sim)
+    for st in cp["native"]["states"].values():
+        st["parts"]["rear-wing"]["damage"] = 0.81
+    sim = Session.resume(cp)
+    events = []
+    middle = None
+    for _ in range(220):
+        events.extend(sim.advance(25, sample_every=0)["events"])
+        snap = saved(sim)
+        states = snap["native"]["states"]
+        active = [k for k, s in states.items() if s["stop"]["phase"] == 3]
+        assert len(active) <= 1
+        assert len({s["stop"]["crew_fatigue"] for s in states.values()}) == 1
+        if active and sum(s["stop"]["phase"] == 2 for s in states.values()) == 2:
+            if middle is None:
+                middle = snap
+        if sum(e["kind"] == "pit-exit" for e in events) == 3:
+            break
+    assert middle is not None
+    re = Session.resume(middle)
+    re.advance(snap["native"]["tick"] - middle["native"]["tick"], sample_every=0)
+    assert saved(re) == snap
+    assert [e["entry"] for e in events if e["kind"] == "pit-service-start"] == [
+        c["entry"] for c in cars
+    ]
+    starts = [e["time_s"] for e in events if e["kind"] == "pit-service-start"]
+    ends = [e["time_s"] for e in events if e["kind"] == "pit-service-end"]
+    assert starts[0] < ends[0] <= starts[1] < ends[1] <= starts[2] < ends[2]
+    assert sum(e["kind"] == "pit-exit" for e in events) == 3
+    work = sum(y - x for x, y in zip(starts, ends, strict=True))
+    elapsed = 0.02 * snap["native"]["tick"]
+    assert states[cars[0]["entry"]]["stop"]["crew_fatigue"] == pytest.approx(
+        0.13 + work / 600 - (elapsed - work) / 7200, abs=1e-9
+    )
+
+
+def test_retirement_frees_a_reserved_but_unmounted_team_set():
+    cars = [inbound(), inbound("f1-30", gap=110)]
+    tyre = next(iter(cars[0]["spares"]))
+    cp = saved(Session(MONZA, cars))
+    cp["native"]["states"]["f1-1"]["parts"]["engine"]["hazard_left"] = 1e-15
+    sim = Session.resume(cp)
+    sim.schedule(
+        [
+            (0, "f1-1", Command(service=PitRequest(tyres=tyre))),
+            (2, "f1-30", Command(service=PitRequest(tyres=tyre))),
+        ]
+    )
+    b = sim.advance(3000, sample_every=0)
+    assert one(b, "retirement")["entry"] == "f1-1"
+    assert one(b, "tyre-change")["entry"] == "f1-30"
+    assert state(sim, "f1-1")["stop"]["phase"] == 0
+    assert saved(Session.resume(saved(sim))) == saved(sim)
+
+
+def test_aggregate_only_transfer_is_not_undone_at_the_next_wheel_update():
+    car = inbound()
+    baseline = Session(MONZA, [car])
+    parts = baseline.component_states()
+    observed = parts[car["tyre_set"]]["state"]
+    observed.update(
+        distance=5032.75, wear=0.64, temperature=71.3, hazard_left=0.042, damage=0.2
+    )
+    field = saved(baseline)["config"]["field"]
+    follow = Session(MONZA, field, component_states=parts)
+    assert follow.component_states()[car["tyre_set"]]["state"] == observed
+    follow.advance(2, sample_every=0)
+    actual = state(follow, car["entry"])["parts"]["tyre"]
+    assert (
+        actual["distance"] > observed["distance"] and actual["wear"] >= observed["wear"]
+    )
+    assert actual["temperature"] == pytest.approx(observed["temperature"], abs=0.1)
+    assert 0 < actual["hazard_left"] <= observed["hazard_left"]
+
+
+def test_retirement_mid_service_preserves_real_work_and_can_resume_after_deadlines():
+    layout = "circuit-de-la-sarthe:24h"
+    car = inbound("wec-5", layout)
+    key = car["entry"]
+    sim = scheduled(
+        layout, [car], [PitRequest(tyres=next(iter(car["spares"])), fuel=25)]
+    )
+    for _ in range(160):
+        sim.advance(25, sample_every=0)
+        cp = saved(sim)
+        original = cp["native"]["states"][key]
+        if 0 < original["stop"]["fuel_added"] < 25:
+            break
+    assert 0 < original["stop"]["fuel_added"] < 25
+    # A component reaches its certified life during the stop.
+    original["parts"]["engine"]["wear"] = 1.0
+    sim = Session.resume(cp)
+    events = sim.advance(3000, sample_every=0)["events"]
+    aborted = state(sim, key)
+    assert one({"events": events}, "retirement")["entry"] == key
+    assert all(
+        e["kind"] not in {"pit-exit", "pit-service-end", "tyre-change"} for e in events
+    )
+    assert aborted["stop"]["phase"] == 6 and not aborted["stop"]["jobs"]["box"]
+    assert original["fuel"] <= aborted["fuel"] < car["start"]["fuel"] + 25
+    clone = Session.resume(saved(sim))
+    assert clone.advance(300, sample_every=5) == sim.advance(300, sample_every=5)

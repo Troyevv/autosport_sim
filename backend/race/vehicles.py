@@ -10,7 +10,7 @@ from ..catalog import SEASON_LINEUP, lineup_for
 from ..components.catalog import SEASON_PARTS
 from ..manufacturer.profile import parameters
 from ..programme.rules import config_for
-from ..production.workshop import physical_faults
+from ..production.workshop import crew as workshop_crew, physical_faults
 from ..supplier_engineering import agreement
 
 
@@ -248,15 +248,31 @@ def freeze(
     )
 
 
+def staff_condition(career, table, key):
+    value = career[table][key].get("fatigue", 0)
+    record = career["components"].get("race_staff", {}).get(key, {})
+    # Personnel stores whole percent. Keep fractional same-day race work and
+    # defer to personnel's normal recovery after the calendar advances.
+    exact = (
+        record["exact"]
+        if record.get("day") == career["date"] and record["percent"] == value
+        else value / 100
+    )
+    return dict(table=table, percent=value, exact=exact, session=record.get("session"))
+
+
 def pit_staff(chief, group=None):
     skills = chief.get("skills", {})
     speed = skills.get("Пит-стопы", 35)
     precision = skills.get("Сборка", 35)
     teamwork = skills.get("Координация", 35)
     if group:
-        speed = (speed + group["speed"]) / 2
-        precision = (precision + group["precision"]) / 2
-        teamwork = (teamwork + cohesion(group)) / 2
+        speed = (speed + group.get("speed", group.get("qualification", speed))) / 2
+        precision = (
+            precision + group.get("precision", group.get("qualification", precision))
+        ) / 2
+        if "team_days" in group and "motivation" in group:
+            teamwork = (teamwork + cohesion(group)) / 2
     return dict(
         skill=speed / 100,
         precision=precision / 100,
@@ -356,10 +372,9 @@ def career_vehicle(
         compound = mounted_set["compound"]
     contracts = {}
     for slot, (iid, drawing) in parts.items():
-        if (
-            not components.compatible(state, world, entry, drawing)
-            or components.condition(state, iid)["damaged"]
-        ):
+        if not components.compatible(
+            state, world, entry, drawing
+        ) or not components.serviceable(state, iid):
             raise ValueError(f"Ineligible fitted serial {iid}")
         if slot in {"engine", "tyre", "transmission"} and "market" in state:
             contract = agreement(state, world, entry, slot)
@@ -383,15 +398,29 @@ def career_vehicle(
         slot: components.condition(state, iid) for slot, iid in fitted.items()
     }
     chief = components.specialists(state, world, entry).get("chief-mechanic")
-    group = next(
-        (
-            g
-            for g in state.get("collectives", {}).values()
-            if g["org"] == entry["org"] and g["name"] == "Механики и пит-бригада"
-        ),
-        None,
+    group = (
+        workshop_crew(state, entry["org"], False) if "collectives" in state else None
     )
+    if group is None:
+        group = next(
+            (
+                g
+                for g in state.get("collectives", {}).values()
+                if g["org"] == entry["org"] and g["name"] == "Картинговые механики"
+            ),
+            None,
+        )
     result["mechanics"] = pit_staff(state["people"].get(chief, {}), group)
+    staff = {}
+    if chief:
+        staff[chief] = staff_condition(state, "people", chief)
+    if group:
+        staff[group["id"]] = staff_condition(state, "collectives", group["id"])
+    if staff:
+        result["mechanics"]["fatigue"] = max(
+            worker["exact"] for worker in staff.values()
+        )
+    result["staff_basis"] = staff
     tyre_spec = parts["tyre"][1]["id"]
     admit_spares(
         result,
@@ -411,11 +440,11 @@ def career_vehicle(
         if "production" in state:
             serial_fault, batch_fault = physical_faults(state, iid)
             result["faults"][iid] = 2 if batch_fault else int(serial_fault)
-        record = retained.get(iid, {})
+        record = components.race_condition(state, iid) or {}
         result["stock_basis"][iid] = dict(
             summary=dict(current), session=record.get("session")
         )
-        if record.get("summary") == current:
+        if record:
             result["prior_parts"][iid] = record["part"]
             if record["tyres"]:
                 result["prior_sets"][iid] = record["tyres"]

@@ -59,7 +59,7 @@ struct ServiceConfig {
     double skill{}, precision{}, cohesion{}, fatigue{};
     bool allowed{}, serial_fuel{};
 };
-enum class Phase { track, requested, inbound, working, release, outbound };
+enum class Phase { track, requested, inbound, working, release, outbound, stranded };
 struct Stop {
     Phase phase{};
     ServiceRequest jobs;
@@ -199,6 +199,7 @@ struct Vehicle {
     int grid_lap = 0;                 // initial epoch for a grid straddling the timing line
 };
 void init_service(Vehicle &car, const Conditions &env);
+void reserve_next_failure(State &s, Slot slot);
 void apply_condition(Vehicle &car);
 void cool_removed_sets(Vehicle &car, const Conditions &env);
 void update_parts(Vehicle &car, double travel, const Conditions &env, double time, Batch &batch);
@@ -213,6 +214,7 @@ void request_stop(Vehicle &car, const ServiceRequest &req, std::int64_t tick, Ba
                   const std::vector<Vehicle> &field);
 Control pit_control(const Track &track, Vehicle &car, const std::vector<Vehicle> &field,
                     Control input, std::int64_t tick, Batch &batch);
+void cancel_retired_stop(State &s, std::int64_t tick);
 void pit_progress(const Track &track, Vehicle &car, Cursor from, std::int64_t tick, Batch &batch);
 double race_station(const Track &track, Cursor position);
 void validate_service(const Vehicle &car, const State &s, std::int64_t tick);
@@ -244,6 +246,7 @@ class Dynamics {
     const Track &track_;
     Conditions env_;
     std::vector<Vehicle> cars_;
+    std::map<std::string, std::vector<size_t>> crews_;
     GeometryCache geometry_;
     std::vector<Order> orders_;
     std::int64_t tick_ = 0;

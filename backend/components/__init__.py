@@ -1,5 +1,6 @@
 """Career component inventory, installation and verified operation (#45)."""
 
+from copy import deepcopy
 from hashlib import sha256
 from datetime import date, timedelta
 from pydantic import Field
@@ -60,6 +61,46 @@ def condition(state, iid):
     return state["components"]["condition"].get(
         iid, dict(distance_m=0, wear_ppm=0, damaged=False)
     )
+
+
+def race_condition(state, iid):
+    """Overlay verified warehouse usage on the last precise observation of this serial."""
+    stored = state["components"].get("race_stock", {}).get(iid)
+    if not stored:
+        return None
+    result = deepcopy(stored)
+    current = condition(state, iid)
+    basis = stored["summary"]
+    part = result["part"]["state"]
+    part["distance"] += current["distance_m"] - basis["distance_m"]
+    wear_delta = (current["wear_ppm"] - basis["wear_ppm"]) / 1e6
+    part["wear"] = min(1.0, max(0.0, part["wear"] + wear_delta))
+    if result["tyres"] and wear_delta:
+        for wheel in result["tyres"]["tyres"]:
+            wheel["wear"] = min(1.0, max(0.0, wheel["wear"] + wear_delta))
+    if current["damaged"] != basis["damaged"]:
+        part.update(
+            damage=float(current["damaged"]),
+            failed=current["damaged"],
+            diagnosed=current["damaged"] or part["wear"] > 0.8,
+        )
+    result["summary"] = dict(current)
+    return result
+
+
+def repair_condition(state, iid):
+    """A confirmed workshop repair restores function while keeping the serial's history."""
+    data = state["components"]
+    current = dict(condition(state, iid), damaged=False)
+    if current["wear_ppm"] >= 10**6 or remaining(state, iid) <= 0:
+        return
+    observed = race_condition(state, iid)
+    if observed:
+        part = observed["part"]["state"]
+        part.update(damage=0.0, failed=False, diagnosed=part["wear"] > 0.8)
+        observed["summary"] = dict(current)
+        data["race_stock"][iid] = observed
+    data["condition"][iid] = current
 
 
 def remaining(state, iid):

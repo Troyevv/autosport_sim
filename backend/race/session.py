@@ -271,7 +271,7 @@ class Session:
         with self._lock:
             return dict(
                 version=1,
-                physics_revision=4,
+                physics_revision=5,
                 config=deepcopy(self._config),
                 native=self._native.checkpoint(),
             )
@@ -283,6 +283,7 @@ class Session:
             2,
             3,
             4,
+            5,
         }:
             raise ValueError("Unsupported race physics checkpoint")
         result = cls(**saved["config"])
